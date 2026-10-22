@@ -52,7 +52,6 @@ class configurationItem {
         "Indexing.Corax.QueryPlanCache.MaxPlansPerQuery",
         "Indexing.Corax.QueryPlanCache.MaxDistinctQueries",
         "Indexing.Corax.ForcedExecutionStrategy",
-        "Indexing.Corax.VectorSearch.CacheSizeInMb",
         "Indexing.Corax.VectorSearch.DefaultMinimumSimilarity",
         "Indexing.Corax.VectorSearch.DefaultNumberOfEdges",
         "Indexing.Corax.VectorSearch.DefaultNumberOfCandidatesForIndexing",
@@ -76,6 +75,7 @@ class configurationItem {
                 "Indexing.MergeFactor",
                 "Indexing.NumberOfLargeSegmentsToMergeInSingleBatch",
                 "Indexing.Querying.Corax.NullFirst",
+                "Indexing.Corax.VectorSearch.CacheSizeInMb",
          */
     ];
 
