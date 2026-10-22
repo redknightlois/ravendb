@@ -9,7 +9,9 @@ using FastTests.Voron.FixedSize;
 using Raven.Server.Documents.Indexes.VectorSearch;
 using Tests.Infrastructure;
 using Voron;
+using Voron.Data.BTrees;
 using Voron.Data.Graphs;
+using Voron.Exceptions;
 using Voron.Global;
 using Xunit;
 using Random = System.Random;
@@ -566,5 +568,25 @@ public class BasicGraphs(ITestOutputHelper output) : StorageTest(output)
             double average = levelZeroDegrees.Average();
             Assert.True(average > 1.5 * numberOfEdges, $"Average layer 0 degree is {average:F2}, expected more than {1.5 * numberOfEdges}");
         }
+    }
+
+    [RavenFact(RavenTestCategory.Voron | RavenTestCategory.Vector)]
+    public void TheGraphVersionCheckReadsATreeWithCompressedLeaves()
+    {
+        var random = new Random(1337);
+        using (var wtx = Env.WriteTransaction())
+        {
+            var tree = wtx.CreateTree("compressed", flags: TreeFlags.LeafsCompressed);
+            foreach (var i in Enumerable.Range(0, 5_000).OrderBy(_ => random.Next()))
+                tree.Add($"Options/{i:D6}", new byte[random.Next(50, 150)]);
+            wtx.Commit();
+        }
+
+        using var rtx = Env.ReadTransaction();
+        using var _ = Slice.From(Allocator, "Options", out var options);
+        Assert.Throws<PageCompressedException>(() => rtx.ReadTree("compressed").GetDataSize(options));
+
+        Assert.False(Hnsw.HasGraphOfOtherVersion(rtx));
+        Assert.Empty(Hnsw.GraphsOf(rtx));
     }
 }
