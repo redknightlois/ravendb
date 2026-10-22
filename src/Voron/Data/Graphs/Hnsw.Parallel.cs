@@ -155,6 +155,9 @@ public partial class Hnsw
             NodePlacementRunner runner = new(this, maxTasks, token);
             runner.Run();
             SelectOverfullLists(runner, token);
+
+            _forTestingPurposes?.BeforeOlderInLinksRepaired?.Invoke(_searchState);
+            LinkNodesWithoutOlderInLink();
         }
 
         // PERF: A list is selected once after the batch, rather than on every back-link that puts it over its cap. A selection reads the
@@ -163,6 +166,9 @@ public partial class Hnsw
         private void SelectOverfullLists(NodePlacementRunner runner, CancellationToken token)
         {
             var lists = new List<(int Node, int Level)>(_overfullLists.Count);
+            // The base-layer lists before the selection, one after the other.
+            var before = new List<int>();
+            var baseLists = new List<(int Node, int Start, int Count)>();
             var loader = new NodePlacement(this, runner);
             foreach (var (node, level) in _overfullLists)
             {
@@ -173,6 +179,12 @@ public partial class Hnsw
                 _ = _searchState.GetNodeByIndex(node).GetVectorUnmanagedSpan(_searchState);
                 loader.PrepareEdgesOnLLT(node, level);
                 lists.Add((node, level));
+                if (level == 0)
+                {
+                    var edges = _searchState.GetNodeByIndex(node).EdgesIndexesPerLevel[0].ToSpan();
+                    baseLists.Add((node, before.Count, edges.Length));
+                    before.AddRange(edges);
+                }
             }
             _overfullLists.Clear();
 
@@ -181,6 +193,43 @@ public partial class Hnsw
                 placement.SelectInPlace(lists[i].Node, lists[i].Level);
                 return placement;
             }, _ => { });
+
+            // The selection of a base-layer list changes the in-link counts of its targets, which other lists share, so the LLT thread
+            // moves the counts after the loop, list by list.
+            foreach (var (node, start, count) in baseLists)
+                loader.KeepLastOlderInLinks(node, CollectionsMarshal.AsSpan(before).Slice(start, count));
+        }
+
+        // A node can finish placement with only younger candidates, so it has no older in-link for the re-selection to keep. It gets one here,
+        // from the first older node in its own base list or else from the entry point. Every node but the entry point then has an in-link from
+        // an older node, and following those in-links reaches the entry point.
+        private void LinkNodesWithoutOlderInLink()
+        {
+            for (var i = 0; i < _searchState.CreatedNodes; i++)
+            {
+                var nodeIndex = _searchState.GetCreatedNodeIndex(i);
+                ref var node = ref _searchState.GetNodeByIndex(nodeIndex);
+                if (node.NodeId == EntryPointId || node.OlderInLinks > 0)
+                    continue;
+
+                var olderId = EntryPointId;
+                foreach (var id in node.EdgesPerLevel[0].ToSpan())
+                {
+                    if (id >= node.NodeId)
+                        continue;
+                    olderId = id;
+                    break;
+                }
+
+                var nodeId = node.NodeId;
+                ref var older = ref _searchState.GetNodeById(olderId);
+                older.EdgesPerLevel[0].Add(_searchState.Llt.Allocator, nodeId);
+                older.Modified = true;
+                // An index list one entry short would look in sync after the append.
+                if (older.EdgesIndexesPerLevel.Count > 0)
+                    older.EdgesIndexesPerLevel[0].Clear();
+                _searchState.GetNodeByIndex(nodeIndex).CountOlderInLink(olderId, 1);
+            }
         }
 
         private class NodePlacement(Registration parent, NodePlacementRunner runner)
@@ -410,11 +459,21 @@ public partial class Hnsw
                     {
                         Debug.Assert(edgeIdx != currentNodeIndex);
                         ref Node edge = ref _searchState.GetNodeByIndex(edgeIdx);
-                        list.AddUnsafe(edge.NodeId);
+                        // an in-flight edge may already be in the list, lists hold each id once so the in-link counts stay exact
+                        if (list.ToSpan().Contains(edge.NodeId) is false)
+                        {
+                            list.AddUnsafe(edge.NodeId);
+                            if (level == 0)
+                                edge.CountOlderInLink(node.NodeId, 1);
+                        }
 
                         ref var edgeList = ref edge.EdgesPerLevel[level];
+                        if (edgeList.ToSpan().Contains(node.NodeId))
+                            continue;
                         edgeList.Add(_searchState.Llt.Allocator, node.NodeId);
                         edge.Modified = true;
+                        if (level == 0)
+                            node.CountOlderInLink(edge.NodeId, 1);
 
                         // PERF: The append keeps an index list that was in sync, so RegisterForPreloading and PrepareEdgesOnLLT do not rebuild it.
                         // A stale one is cleared, so that equal counts cannot make it look in sync.
@@ -509,7 +568,8 @@ public partial class Hnsw
             /// <summary>
             /// Rewrites the list of a node at a level to the heuristic selection in <see cref="_candidates"/>, which was made from the
             /// snapshot taken when the work was dispatched. Ids that other placements appended since then are kept, and the list is
-            /// selected again when they put it over the cap.
+            /// selected again when they put it over the cap. At the base layer the selection also keeps the edges that are the last
+            /// in-link of their target from an older node.
             /// </summary>
             private void ReplaceEdges(int nodeIndex, int level)
             {
@@ -541,6 +601,8 @@ public partial class Hnsw
                 }
 
                 var keptBackLinks = _candidates.Count > selected;
+                if (level == 0)
+                    KeepLastOlderInLinks(nodeIndex);
 
                 ref Node node = ref _searchState.GetNodeByIndex(nodeIndex);
                 ref var list = ref node.EdgesPerLevel[level];
@@ -567,6 +629,50 @@ public partial class Hnsw
                 parent._forTestingPurposes?.AfterEdgesReplaced?.Invoke(_searchState, nodeIndex, level);
             }
 
+            // Moves the node's base-layer in-link counts from its live list to the new selection, then adds to the selection every live edge
+            // that is the last in-link of its target from an older node. Only an edge that one list holds and the other lacks changes a count,
+            // so a target is marked as modified only when its count changes. PERF: The lists are short, so a scan finds the edges.
+            private void KeepLastOlderInLinks(int nodeIndex)
+            {
+                var nodeId = _searchState.GetNodeByIndex(nodeIndex).NodeId;
+                var selected = _candidates.Count;
+                for (var i = 0; i < selected; i++)
+                {
+                    if (_liveIndexes.Contains(_candidates[i]) is false)
+                        _searchState.GetNodeByIndex(_candidates[i]).CountOlderInLink(nodeId, 1);
+                }
+
+                foreach (var idx in _liveIndexes)
+                {
+                    if (_candidates.IndexOf(idx, 0, selected) >= 0)
+                        continue;
+                    ref var target = ref _searchState.GetNodeByIndex(idx);
+                    target.CountOlderInLink(nodeId, -1);
+                    if (target.NeedsOlderInLinkFrom(nodeId) is false)
+                        continue;
+                    _candidates.Add(idx);
+                    target.CountOlderInLink(nodeId, 1);
+                }
+            }
+
+            // Runs on the LLT thread after a selection in place of the node's base-layer list, which held the edges in before.
+            public void KeepLastOlderInLinks(int nodeIndex, ReadOnlySpan<int> before)
+            {
+                _liveIndexes.Clear();
+                _liveIndexes.AddRange(before);
+                _candidates.Clear();
+                _candidates.AddRange(_searchState.GetNodeByIndex(nodeIndex).EdgesIndexesPerLevel[0].ToSpan());
+                var selected = _candidates.Count;
+                KeepLastOlderInLinks(nodeIndex);
+
+                ref var node = ref _searchState.GetNodeByIndex(nodeIndex);
+                for (var i = selected; i < _candidates.Count; i++)
+                {
+                    node.EdgesPerLevel[0].Add(_searchState.Llt.Allocator, _searchState.GetNodeByIndex(_candidates[i]).NodeId);
+                    node.EdgesIndexesPerLevel[0].Add(_searchState.Llt.Allocator, _candidates[i]);
+                }
+            }
+
             private void AddEdgesFromInFlightNodes(ref Node n, int createdNodeIndex)
             {
                 // Here we add "number of edges" previously added items to as the edges in all their levels
@@ -585,6 +691,8 @@ public partial class Hnsw
                     {
                         n.EdgesPerLevel[level].Add(_searchState.Llt.Allocator, edge.NodeId);
                     }
+                    if (sharedLevels > 0)
+                        edge.CountOlderInLink(n.NodeId, 1);
                 }
                 _indexes.Clear();
             }
