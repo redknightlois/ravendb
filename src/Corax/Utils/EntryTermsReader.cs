@@ -105,7 +105,7 @@ public unsafe struct EntryTermsReader
     public bool IsRaw;
     public bool IsList;
     public bool IsNull;
-    // The stored item belongs to a vector field. It may be a marker without a hash.
+    // The stored item belongs to a vector field. It may be a marker without a reference.
     public bool IsVectorHash;
     public bool IsNonExisting;
 
@@ -143,19 +143,19 @@ public unsafe struct EntryTermsReader
         return false;
     }
 
-    // A vector field stores the hash of each vector. A stored field also keeps a marker without a hash for a null vector or an empty list, and markers are skipped.
-    public bool FindNextVectorHash(long fieldRootPage, out UnmanagedSpan hash)
+    // A vector field stores a reference to each vector, its hash and its node id. A stored field also keeps a marker without a reference for a null vector or an empty list, and markers are skipped.
+    public bool FindNextVectorReference(long fieldRootPage, out UnmanagedSpan reference)
     {
         while (FindNextStored(fieldRootPage))
         {
             if (StoredField is { Length: > 0 } stored)
             {
-                hash = stored;
+                reference = stored;
                 return true;
             }
         }
 
-        hash = default;
+        reference = default;
         return false;
     }
 
