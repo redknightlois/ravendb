@@ -63,16 +63,11 @@ public partial class IndexSearcher
 
         public static bool TryConvertDocumentsIdsToNodesIds(IndexSearcher indexSearcher, in FieldMetadata metadata, ref RoaringBitmap filterResults, out ContextBoundNativeList<long> nodesIdsToScan)
         {
-            var searchState = new Hnsw.SearchState(indexSearcher.Transaction.LowLevelTransaction, metadata.FieldName);
-            // A field that no vector was written to has no graph.
-            if (searchState.IsEmpty || indexSearcher.TryGetRootPageByFieldName(metadata.FieldName, out var vectorRootPage) is false)
+            if (indexSearcher.TryGetRootPageByFieldName(metadata.FieldName, out var vectorRootPage) is false)
             {
                 nodesIdsToScan = default;
                 return false;
             }
-
-            indexSearcher._transaction.TryGetCompactTreeFor(Hnsw.VectorsIdByHashSlice, out var vectorsByHash);
-            var nodesByVectorId = searchState.NodeIdsByVectorId;
 
             nodesIdsToScan = new ContextBoundNativeList<long>(indexSearcher.Allocator);
 
@@ -85,13 +80,10 @@ public partial class IndexSearcher
                 for (int i = 0; i < read; i++)
                 {
                     var entryTermsReader = indexSearcher.GetEntryTermsReader(batch[i], ref p);
-                    while (entryTermsReader.FindNextVectorHash(vectorRootPage, out var vectorHash))
+                    while (entryTermsReader.FindNextVectorReference(vectorRootPage, out var vectorReference))
                     {
-                        if (vectorsByHash.TryGetValue(vectorHash, out var vectorId))
-                        {
-                            if (nodesByVectorId.TryGetValue(vectorId, out var nodeId))
-                                nodesIdsToScan.Add(nodeId);
-                        }
+                        if (vectorReference is { Length: Hnsw.VectorReferenceSize })
+                            nodesIdsToScan.Add(Hnsw.NodeIdOf(vectorReference.ToSpan()));
                     }
                 }
             }
@@ -125,8 +117,7 @@ public partial class IndexSearcher
         string loweredDocumentId = documentId.ToLowerInvariant();
         if (idField == null ||
             idField.TryGetValue(loweredDocumentId, out var rawId) is false ||
-            TryGetRootPageByFieldName(metadata.FieldName, out var vectorRootPage) is false ||
-            _transaction.TryGetCompactTreeFor(Hnsw.VectorsIdByHashSlice, out var vectorsByHash) is false)
+            TryGetRootPageByFieldName(metadata.FieldName, out var vectorRootPage) is false)
             return EmptyMatch();
         PortableExceptions.ThrowIf<InvalidOperationException>((rawId & (long)TermIdMask.EnsureIsSingleMask) != (long)TermIdMask.Single,
             "The provided id must be a document id mapped to a single value, but got: " + documentId + ", which maps to: " + rawId);
@@ -138,14 +129,15 @@ public partial class IndexSearcher
         var searchState = new Hnsw.SearchState(_transaction.LowLevelTransaction, metadata.FieldName);
 
         List<VectorValue> vectors = [];
-        while (reader.FindNextVectorHash(vectorRootPage, out var hash))
+        while (reader.FindNextVectorReference(vectorRootPage, out var vectorReference))
         {
             PortableExceptions.ThrowIf<InvalidOperationException>(reader.IsVectorHash is false, "Expected vector field, but got " + metadata.FieldName + ", which isn't a vector");
 
-            if (vectorsByHash.TryGetValue(hash.ToSpan(), out var vectorId) is false)
+            if (vectorReference is not { Length: Hnsw.VectorReferenceSize })
                 continue;
 
-            var vectorSpan = Hnsw.NodeReader.ReadVector(vectorId, searchState);
+            searchState.ReadNode(Hnsw.NodeIdOf(vectorReference.ToSpan()), out var node);
+            var vectorSpan = node.ReadVector(searchState);
             vectors.Add(new VectorValue(null, vectorSpan.AsMemory()));
         }
 
