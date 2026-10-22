@@ -201,7 +201,7 @@ public unsafe partial class Hnsw
                             threshold = Threshold();
                             isFull = threshold > float.NegativeInfinity;
                         }
-                    } while (isFull == false && ++level < _searchState.GetNodeByIndex(cur).GetLevelCount());
+                    } while (isFull == false && ++level < _searchState.GetNodeByIndex(cur).CountOfLevels);
                 }
 
                 ProcessResults();
