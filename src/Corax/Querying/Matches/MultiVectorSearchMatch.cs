@@ -157,6 +157,7 @@ public struct MultiVectorSearchMatch : IPostFilterMatch
 
         _matches.Init(_indexSearcher.Allocator, 128);
         _distances.Init(_indexSearcher.Allocator, 128);
+        RoaringBitmap? filter = _filterQuery != null ? _filterResults : null;
         for (var i = 0; i < _vectorsToSearch.Length; ++i)
         {
             // Invariant: when a new retriever starts, the shared priority queues on SearchState
@@ -169,7 +170,7 @@ public struct MultiVectorSearchMatch : IPostFilterMatch
             {
                 _ when _scanningQuery => Hnsw.ExactNearest(sharedSearchState, _numberOfCandidates, vector, _minimumMatch, nodesToScan: _nodesIdsToScan),
                 true => Hnsw.ExactNearest(sharedSearchState, _numberOfCandidates, vector, _minimumMatch),
-                false => Hnsw.ApproximateNearest(sharedSearchState, _numberOfCandidates, vector, _minimumMatch, _filterQuery != null),
+                false => Hnsw.ApproximateNearest(sharedSearchState, _numberOfCandidates, vector, _minimumMatch, filter),
             };
 
             if (i == 0)
