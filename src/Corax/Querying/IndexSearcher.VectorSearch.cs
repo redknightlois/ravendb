@@ -20,7 +20,8 @@ public partial class IndexSearcher
 {
     internal static class VectorSearchUtils
     {
-        public static bool ShouldScan(IndexSearcher indexSearcher, long filterMatchesCount, bool isExact, IQueryMatch filterQuery, int scanningThreshold, int numberOfCandidates)
+        // PERF: A slot of the graph search's working set costs about as much as scanning five of the filter's nodes, so the scan wins when the filter holds no more than five times that working set.
+        public static bool ShouldScan(IndexSearcher indexSearcher, long filterMatchesCount, bool isExact, IQueryMatch filterQuery, int scanningThreshold, int numberOfCandidates, long countOfVectors)
         {
             if (filterQuery == null)
                 return false;
@@ -32,7 +33,7 @@ public partial class IndexSearcher
             if (indexSearcher._testingConfiguration is {DisableVectorSearchScanning: true})
                 return false;
 
-            return filterMatchesCount < scanningThreshold || filterMatchesCount * 0.5 < numberOfCandidates;
+            return filterMatchesCount < scanningThreshold || filterMatchesCount <= 5L * Hnsw.FilteredBeam(numberOfCandidates, filterMatchesCount, countOfVectors);
         }
 
         public static RoaringBitmap LoadFilterMatches(IndexSearcher indexSearcher, ref IQueryMatch query, out bool owned)
@@ -107,6 +108,9 @@ public partial class IndexSearcher
 
             return nodesIdsToScan.Count > 0;
         }
+
+        public static Func<ContextBoundNativeList<long>> FilterNodes(IndexSearcher indexSearcher, FieldMetadata metadata, RoaringBitmap filterResults) =>
+            () => TryConvertDocumentsIdsToNodesIds(indexSearcher, metadata, ref filterResults, out var nodes) ? nodes : default;
     }
 
 
