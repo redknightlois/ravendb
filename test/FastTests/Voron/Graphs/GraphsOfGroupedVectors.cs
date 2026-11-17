@@ -48,6 +48,20 @@ public class GraphsOfGroupedVectors(ITestOutputHelper output) : StorageTest(outp
         }
     }
 
+    [RavenTheory(RavenTestCategory.Voron | RavenTestCategory.Vector)]
+    [InlineDataWithRandomSeed]
+    [InlineDataWithRandomSeed]
+    [InlineDataWithRandomSeed]
+    public void SearchWithFewCandidatesFindsTheNearestOfAGroup(int seed)
+    {
+        const int nearest = 10;
+        StoreGroupByGroup(seed);
+
+        var queries = Enumerable.Range(0, 3 * Groups).Select(i => VectorOf(i % Groups)).ToArray();
+        int found = queries.Sum(query => Search(query, DefaultCandidates).Take(nearest).Intersect(Search(query, nearest, exact: true)).Count());
+        Assert.InRange(found, queries.Length * nearest * 2 / 3, queries.Length * nearest);
+    }
+
     private void StoreGroupByGroup(int seed)
     {
         _random = new Random(seed);
@@ -86,11 +100,13 @@ public class GraphsOfGroupedVectors(ITestOutputHelper output) : StorageTest(outp
         tx.Commit();
     }
 
-    private List<long> Search(byte[] vector, int numberOfCandidates)
+    private List<long> Search(byte[] vector, int numberOfCandidates, bool exact = false)
     {
         using var tx = Env.ReadTransaction();
         using var _ = Slice.From(tx.Allocator, TreeName, out var name);
-        using var search = Hnsw.ApproximateNearest(tx.LowLevelTransaction, name, numberOfCandidates, vector, minimumSimilarity: 0f);
+        using var search = exact
+            ? Hnsw.ExactNearest(tx.LowLevelTransaction, name, numberOfCandidates, vector, minimumSimilarity: 0f)
+            : Hnsw.ApproximateNearest(tx.LowLevelTransaction, name, numberOfCandidates, vector, minimumSimilarity: 0f);
 
         var ids = new long[256];
         var distances = new float[256];

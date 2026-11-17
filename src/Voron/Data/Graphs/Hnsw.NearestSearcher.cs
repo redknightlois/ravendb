@@ -35,6 +35,9 @@ public unsafe partial class Hnsw
             private readonly NearestEdgesFlags _flags;
             private NativeList<int> _indexes;
             private NativeList<long> _nodeIds;
+            private NativeList<nint> _rows;
+            // The neighbors that a steered traversal checked, each with the lowest distance its code makes likely.
+            private NativeList<(long Id, float Lowest)> _checked;
             private long _vectorReadCounter = 0;
             private readonly int _startingPointIndex;
             // Owned by the SearchState; null when the graph carries no codes.
@@ -82,6 +85,8 @@ public unsafe partial class Hnsw
                 _flags = flags;
                 _indexes = new NativeList<int>();
                 _nodeIds = new NativeList<long>();
+                _rows = new NativeList<nint>();
+                _checked = new NativeList<(long, float)>();
                 _screen = screen;
             }
 
@@ -141,6 +146,9 @@ public unsafe partial class Hnsw
 
             public ContextBoundNativeList<int> Search()
             {
+                if (_screen is not null && _level == 0 && _filter is null)
+                    return SearchSteered();
+
                 var candidatesQ = _searchState._candidatesQ;
                 var visitedCounter = InitState();
                 var threshold = Threshold();
@@ -215,6 +223,120 @@ public unsafe partial class Hnsw
                 return _scan.Search();
             }
 
+            /// <summary>
+            /// Orders the candidates and the working set by the estimates of the codes, so a neighbor is checked from its code row alone and only the nodes that
+            /// the traversal expands, and the neighbors whose code gives no estimate, are resolved. The working set holds expanded nodes only: when the flags drop nodes with empty posting lists, such a node is
+            /// expanded and never takes a place in it. The results are the nearest by exact distance of the final working set and of the checked nodes that the error of
+            /// their estimates may have kept out of it.
+            /// </summary>
+            private ContextBoundNativeList<int> SearchSteered()
+            {
+                var candidatesQ = _searchState._steeredCandidatesQ;
+                var workingQ = _searchState._steeredWorkingQ;
+                var allocator = _searchState.Llt.Allocator;
+                bool dropsEmpty = _flags.HasFlag(NearestEdgesFlags.FilterNodesWithEmptyPostingLists);
+
+                _searchState.OnQueryVector(_vector);
+
+                // The starting point is measured exactly; a node queued during the walk carries the estimate of its code.
+                long startId = _searchState.GetNodeByIndex(_startingPointIndex).NodeId;
+                var startDistance = _searchState.QueryDistance(_vector.Span, _startingPointIndex, ref _vectorReadCounter);
+                bool keepsStart = _flags.HasFlag(NearestEdgesFlags.StartingPointAsEdge);
+                _screen.Mark(startId);
+                candidatesQ.Enqueue(startId, startDistance);
+
+                // Best first: the nearest queued node is expanded next. Once it is farther than the farthest node of a full working set, no queued node can enter it.
+                while (candidatesQ.TryDequeue(out var id, out var distance))
+                {
+                    if (distance > Farthest(workingQ))
+                        break;
+
+                    // An expanded node takes a place in the working set at the distance it was queued with, unless it is the starting point and the flags leave it out,
+                    // or it has no entries and the flags drop such nodes. Either way its edges are followed.
+                    ref var node = ref _searchState.GetDecodedNode(_searchState.GetNodeIndexById(id));
+                    if ((id != startId || keepsStart) &&
+                        (dropsEmpty == false || (node.PostingListId & Constants.Graphs.VectorId.EnsureIsSingleMask) != Constants.Graphs.VectorId.Tombstone))
+                    {
+                        if (workingQ.Count < _internalNumberOfCandidates)
+                            workingQ.Enqueue(id, -distance);
+                        else
+                            workingQ.EnqueueDequeue(id, -distance);
+                    }
+
+                    _nodeIds.ResetAndCopyFrom(allocator, node.Edges(_level));
+                    // As in the search without codes: while the working set has room, the edges of the upper levels are followed too.
+                    for (int level = _level + 1; level < node.CountOfLevels && workingQ.Count < _internalNumberOfCandidates; level++)
+                    {
+                        var edges = node.Edges(level);
+                        _nodeIds.EnsureCapacityFor(allocator, edges.Length);
+                        _nodeIds.AddRangeUnsafe(edges);
+                    }
+
+                    int count = _nodeIds.Count;
+                    // PERF: The code rows of the neighbors start loading before the first estimate, so their cache misses overlap.
+                    _rows.ResetAndEnsureCapacity(allocator, count);
+                    for (int i = 0; i < count; i++)
+                        _rows.AddUnsafe(_screen.IsMarked(_nodeIds[i]) ? 0 : (nint)_searchState.GetCodeRowAndPrefetchIfSupported(_nodeIds[i]));
+
+                    for (int i = 0; i < count; i++)
+                    {
+                        long next = _nodeIds[i];
+                        // A node is queued or passed over once per query.
+                        if (_screen.Mark(next) == false)
+                            continue;
+
+                        // The estimate stands in for the distance, so a neighbor costs its code row and no vector. A neighbor without a row, or whose code or query has no
+                        // direction, is measured exactly.
+                        var row = (byte*)_rows[i];
+                        double error = 0;
+                        double estimate = row != null ? _screen.Estimate(new ReadOnlySpan<byte>(row, _searchState._codeRowBytes), out error) : double.NaN;
+                        bool isExact = double.IsNaN(estimate);
+                        float nextDistance = isExact
+                            ? _searchState.QueryDistance(_vector.Span, _searchState.GetNodeIndexById(next), ref _vectorReadCounter)
+                            : (float)estimate;
+                        _checked.Add(allocator, (next, isExact ? nextDistance : (float)(estimate - error)));
+                        // A neighbor farther than the farthest node of a full working set could never be expanded.
+                        if (nextDistance < Farthest(workingQ))
+                            candidatesQ.Enqueue(next, nextDistance);
+                    }
+                }
+
+                // The estimates only choose which nodes are expanded. The working set is measured exactly, and so is every checked node that may be nearer than
+                // the farthest result: nodes whose distances differ by less than the error of an estimate are in no order in the working set.
+                candidatesQ.Clear();
+                int visitedCounter = ++_searchState._visitsCounter;
+                while (workingQ.TryDequeue(out var id, out _))
+                    Measure(id, visitedCounter, dropsEmpty);
+
+                foreach (var (id, lowest) in _checked.ToSpan())
+                {
+                    if (-lowest > Bound(_searchState._nearestEdgesQ, _internalNumberOfCandidates))
+                        Measure(id, visitedCounter, dropsEmpty);
+                }
+
+                ProcessResults();
+                return _candidates;
+            }
+
+            // Adds the node to the results by its exact distance, once.
+            private void Measure(long id, int visitedCounter, bool dropsEmpty)
+            {
+                int index = _searchState.GetNodeIndexById(id);
+                ref var node = ref _searchState.GetDecodedNode(index);
+                if (node.Visited == visitedCounter)
+                    return;
+
+                node.Visited = visitedCounter;
+                if (dropsEmpty && (node.PostingListId & Constants.Graphs.VectorId.EnsureIsSingleMask) == Constants.Graphs.VectorId.Tombstone)
+                    return;
+
+                Keep(_searchState._nearestEdgesQ, _internalNumberOfCandidates, index, -_searchState.QueryDistance(_vector.Span, index, ref _vectorReadCounter));
+            }
+
+            // The distance of the farthest node of a full working set; infinity while it has room.
+            private float Farthest(PriorityQueue<long, float> workingQ) =>
+                workingQ.Count == _internalNumberOfCandidates && workingQ.TryPeek(out _, out var negatedDistance) ? -negatedDistance : float.PositiveInfinity;
+
             private void ProcessResults()
             {
                 var resultsQ = _filter is null ? _searchState._nearestEdgesQ : _searchState._admittedQ;
@@ -262,7 +384,11 @@ public unsafe partial class Hnsw
                 _candidates.Dispose();
                 _nodeIds.Dispose(_searchState.Llt.Allocator);
                 _indexes.Dispose(_searchState.Llt.Allocator);
+                _rows.Dispose(_searchState.Llt.Allocator);
+                _checked.Dispose(_searchState.Llt.Allocator);
                 _searchState._candidatesQ.Clear();
+                _searchState._steeredCandidatesQ.Clear();
+                _searchState._steeredWorkingQ.Clear();
             }
         }
     }
