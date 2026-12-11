@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading;
+using System.Threading.Tasks;
 using Sparrow;
 using Sparrow.Binary;
 using Sparrow.Server.Utils;
@@ -115,6 +116,8 @@ public partial class Hnsw
     public partial class Registration
     {
         private int _nextNodeIndex;
+        // The lists, with their level, that back-links put over their cap during the batch. Read and written on the LLT thread.
+        private readonly HashSet<(int Node, int Level)> _overfullLists = [];
 
         public int MaxConcurrentBatches = 512;
 
@@ -151,6 +154,33 @@ public partial class Hnsw
             int maxTasks = Math.Min(numberOfBatches, MaxConcurrentBatches);
             NodePlacementRunner runner = new(this, maxTasks, token);
             runner.Run();
+            SelectOverfullLists(runner, token);
+        }
+
+        // PERF: A list is selected once after the batch, rather than on every back-link that puts it over its cap. A selection reads the
+        // vectors of the edges of its list and writes that list alone, so a parallel loop selects the lists. A work item per list costs a
+        // hand-off to a pool worker and back, and a small batch keeps too few of them in flight for the workers to stay busy.
+        private void SelectOverfullLists(NodePlacementRunner runner, CancellationToken token)
+        {
+            var lists = new List<(int Node, int Level)>(_overfullLists.Count);
+            var loader = new NodePlacement(this, runner);
+            foreach (var (node, level) in _overfullLists)
+            {
+                if (_searchState.GetNodeByIndex(node).EdgesPerLevel[level].Count <= _searchState.Options.MaxEdgesAtLevel(level))
+                    continue;
+
+                // The LLT thread loads what the selection reads.
+                _ = _searchState.GetNodeByIndex(node).GetVectorUnmanagedSpan(_searchState);
+                loader.PrepareEdgesOnLLT(node, level);
+                lists.Add((node, level));
+            }
+            _overfullLists.Clear();
+
+            Parallel.For(0, lists.Count, new ParallelOptions { CancellationToken = token }, () => new NodePlacement(this, runner), (i, _, placement) =>
+            {
+                placement.SelectInPlace(lists[i].Node, lists[i].Level);
+                return placement;
+            }, _ => { });
         }
 
         private class NodePlacement(Registration parent, NodePlacementRunner runner)
@@ -322,7 +352,7 @@ public partial class Hnsw
                         while (_candidatesQ.TryDequeue(out var cur, out var curDistance))
                         {
                             if (-curDistance < lowerBound &&
-                                _nearestEdgesQ.Count == _searchState.Options.NumberOfCandidates)
+                                _nearestEdgesQ.Count == _searchState.Options.CandidatesAtLevel(level))
                                 break;
 
                             _processEdgesWorker.Reset(insertedVector, lowerBound, cur, level);
@@ -338,7 +368,7 @@ public partial class Hnsw
                         }
                         _candidates.Reverse();
 
-                        if (_candidates.Count > _searchState.Options.MaxEdgesAtLevel(level))
+                        if (_candidates.Count > _searchState.Options.PrunedFillLimitAtLevel(level))
                         {
                             _indexes.Clear();
                             _vectors.Clear();
@@ -371,40 +401,92 @@ public partial class Hnsw
                         ref var edgeList = ref edge.EdgesPerLevel[level];
                         edgeList.Add(_searchState.Llt.Allocator, node.NodeId);
 
-                        // Mirror the append into EdgesIndexesPerLevel so RegisterForPreloading
-                        // can skip its O(M) NodeId -> index rebuild. We only update when the
-                        // cache is already populated for this level and was in sync before this
-                        // append; otherwise we leave the lazy rebuild to fix it.
+                        // PERF: The append keeps an index list that was in sync, so RegisterForPreloading and PrepareEdgesOnLLT do not rebuild it.
+                        // A stale one is cleared, so that equal counts cannot make it look in sync.
                         if (edge.EdgesIndexesPerLevel.Count > level)
                         {
                             ref var edgeIndexes = ref edge.EdgesIndexesPerLevel[level];
                             if (edgeIndexes.Count == edgeList.Count - 1)
                                 edgeIndexes.Add(_searchState.Llt.Allocator, currentNodeIndex);
+                            else
+                                edgeIndexes.Clear();
                         }
 
                         if (edgeList.Count <= _searchState.Options.MaxEdgesAtLevel(level))
                             continue;
 
+                        // A list is selected after the batch, unless it grows past twice its cap.
+                        if (edgeList.Count <= 2 * _searchState.Options.MaxEdgesAtLevel(level))
+                        {
+                            parent._overfullLists.Add((edgeIdx, level));
+                            continue;
+                        }
+
                         _requiresEdgeFiltering.Add(edgeIdx);
                     }
 
-                    for (var filtered = 0; filtered < _requiresEdgeFiltering.Count; filtered++)
-                    {
-                        var edgeIdx = _requiresEdgeFiltering[filtered];
-                        UnmanagedSpan vector;
-                        {
-                            ref Node edge = ref _searchState.GetNodeByIndex(edgeIdx);
-                            vector = edge.GetVectorUnmanagedSpan(_searchState);
-                            ClearVisited();
-                            MarkVisited(edgeIdx);
-                        }
+                    // The edges of the nodes placed at the same time come before the candidates, so the list may start over its cap.
+                    if (list.Count > _searchState.Options.MaxEdgesAtLevel(level))
+                        parent._overfullLists.Add((currentNodeIndex, level));
 
-                        _filterEdgesWorker.Reset(vector, edgeIdx, level);
-                        yield return _filterEdgesWorker;
-                        
-                        PortableExceptions.ThrowIf<InvalidOperationException>(_candidates.Count == 0 , "Cannot add a node to the graph without any edges after heuristic");
-                        ReplaceEdges(edgeIdx, level);
+                    if (_requiresEdgeFiltering.Count > 0)
+                    {
+                        foreach (var item in SelectRequiredLists(level))
+                            yield return item;
                     }
+                }
+            }
+
+            // Selects the list of a node at a level, in place. Runs on any thread, while no other thread writes the nodes or reads this list.
+            public void SelectInPlace(int nodeIndex, int level)
+            {
+                ref var node = ref _searchState.GetNodeByIndex(nodeIndex);
+                ref var ids = ref node.EdgesPerLevel[level];
+                ref var edges = ref node.EdgesIndexesPerLevel[level];
+
+                _indexes.Clear();
+                _vectors.Clear();
+                foreach (var idx in edges.ToSpan())
+                {
+                    // A list may hold an edge twice, and keeps it once. PERF: The list is short, so a scan finds the repeated edge.
+                    if (idx == nodeIndex || _indexes.Contains(idx))
+                        continue;
+
+                    _indexes.Add(idx);
+                    _vectors.Add(_searchState.GetNodeByIndex(idx).GetVectorUnmanagedSpan(_searchState));
+                }
+
+                _filterEdgesWorker.Select(this, node.GetVectorUnmanagedSpan(_searchState), level);
+                PortableExceptions.ThrowIf<InvalidOperationException>(_candidates.Count == 0, "Cannot add a node to the graph without any edges after heuristic");
+
+                ids.Clear();
+                edges.Clear();
+                foreach (var idx in _candidates)
+                {
+                    ids.AddUnsafe(_searchState.GetNodeByIndex(idx).NodeId);
+                    edges.AddUnsafe(idx);
+                }
+            }
+
+            // Selects the lists in _requiresEdgeFiltering, and those that a selection queues again.
+            private IEnumerable<WorkItem> SelectRequiredLists(int level)
+            {
+                for (var filtered = 0; filtered < _requiresEdgeFiltering.Count; filtered++)
+                {
+                    var edgeIdx = _requiresEdgeFiltering[filtered];
+                    UnmanagedSpan vector;
+                    {
+                        ref Node edge = ref _searchState.GetNodeByIndex(edgeIdx);
+                        vector = edge.GetVectorUnmanagedSpan(_searchState);
+                        ClearVisited();
+                        MarkVisited(edgeIdx);
+                    }
+
+                    _filterEdgesWorker.Reset(vector, edgeIdx, level);
+                    yield return _filterEdgesWorker;
+                    
+                    PortableExceptions.ThrowIf<InvalidOperationException>(_candidates.Count == 0 , "Cannot add a node to the graph without any edges after heuristic");
+                    ReplaceEdges(edgeIdx, level);
                 }
             }
 
@@ -422,6 +504,7 @@ public partial class Hnsw
                 // PERF: An index list that holds as many entries as the id list mirrors it, so the live list is read without a lookup per id.
                 if (live.EdgesIndexesPerLevel.Count > level && live.EdgesIndexesPerLevel[level].Count == ids.Length)
                 {
+                    _searchState.AssertEdgeIndexesMatchEdges(nodeIndex, level);
                     _liveIndexes.AddRange(live.EdgesIndexesPerLevel[level].ToSpan());
                 }
                 else
@@ -500,6 +583,14 @@ public partial class Hnsw
                     Level = level;
                 }
 
+                // Selects from the work lists of the owner, on the calling thread.
+                public void Select(NodePlacement owner, UnmanagedSpan src, int level)
+                {
+                    Owner = owner;
+                    Reset(src, -1, level);
+                    DoWork();
+                }
+
                 protected override void DoWork()
                 {
                     // See: https://icode.best/i/45208840268843 - Chinese, but auto-translate works, and a good explanation with 
@@ -555,7 +646,8 @@ public partial class Hnsw
                     // Keep pruned connections: fill the free slots with the closest candidates the
                     // diversity check rejected, so the node keeps its full degree. The queue yields the
                     // closest candidate first, so pruned is already ordered by distance.
-                    for (int i = 0; i < pruned.Count && candidates.Count < maxEdges; i++)
+                    int prunedFillLimit = searchState.Options.PrunedFillLimitAtLevel(Level);
+                    for (int i = 0; i < pruned.Count && candidates.Count < prunedFillLimit; i++)
                         candidates.Add(pruned[i]);
 
                     for (int i = 0; i < candidates.Count; i++)
@@ -589,7 +681,7 @@ public partial class Hnsw
                     var candidatesQ = Owner._candidatesQ;
                     var lowerBound  = LowerBound;
                     
-                    int numberOfCandidates = searchState.Options.NumberOfCandidates;
+                    int numberOfCandidates = searchState.Options.CandidatesAtLevel(Level);
                     for (int i = 0; i < indexes.Count; i++)
                     {
                         var nextIndex = indexes[i];
@@ -834,7 +926,8 @@ public partial class Hnsw
 
                 for (int i = 0; i < activeTasksCount; i++)
                 {
-                    Enqueue(new NodePlacement(parent, this).Process().GetEnumerator());
+                    var placement = new NodePlacement(parent, this);
+                    Enqueue(placement.Process().GetEnumerator());
                 }
             }
 
