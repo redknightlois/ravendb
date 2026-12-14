@@ -24,11 +24,17 @@ public partial class IndexSearcher
     {
         public static bool ShouldScan(IndexSearcher indexSearcher, long filterMatchesCount, bool isExact, IQueryMatch filterQuery, int scanningThreshold, int numberOfCandidates)
         {
-            var shouldScan = filterQuery != null && (filterMatchesCount < scanningThreshold || isExact || filterMatchesCount * 0.5 < numberOfCandidates);
+            if (filterQuery == null)
+                return false;
+
+            // An exact search finds the same nodes by scanning the nodes of the filter as by scanning the graph, and reads fewer.
+            if (isExact)
+                return true;
+
             if (indexSearcher._testingConfiguration is {DisableVectorSearchScanning: true})
                 return false;
-             
-            return shouldScan;
+
+            return filterMatchesCount < scanningThreshold || filterMatchesCount * 0.5 < numberOfCandidates;
         }
 
         public static GrowableBitArray LoadFilterMatches(IndexSearcher indexSearcher, ref IQueryMatch query)
@@ -248,30 +254,24 @@ public partial class IndexSearcher
 
         var searchState = new Hnsw.SearchState(_transaction.LowLevelTransaction, metadata.FieldName);
 
-        if (reader.FindNextStored(vectorRootPage) is false)
-            return EmptyMatch();
-
-        PortableExceptions.ThrowIf<InvalidOperationException>(reader.IsVectorHash is false, "Expected vector field, but got " + metadata.FieldName + ", which isn't a vector");
-
-        Span<byte> hash = reader.StoredField.Value.ToSpan();
-        if (vectorsByHash.TryGetValue(hash, out var vectorId) is false)
-            return EmptyMatch();
-
-        var vectorSpan = Hnsw.NodeReader.ReadVector(vectorId, searchState);
-
-        var vectorValue = new VectorValue(null, vectorSpan.AsMemory());
-        if (reader.FindNextStored(vectorRootPage) is false) // just a single vector
-            return new VectorSearchMatch(this, metadata, vectorValue, minimumMatch, numberOfCandidates, isExact, isSingleVectorSearch, filterQuery, scanningThreshold);
-
-        List<VectorValue> vectors = [vectorValue];
-        do
+        List<VectorValue> vectors = [];
+        while (reader.FindNextStored(vectorRootPage))
         {
-            vectorSpan = Hnsw.NodeReader.ReadVector(vectorId, searchState);
-            vectorValue = new VectorValue(null, vectorSpan.AsMemory());
-            vectors.Add(vectorValue);
-        } while (reader.FindNextStored(vectorRootPage));
+            PortableExceptions.ThrowIf<InvalidOperationException>(reader.IsVectorHash is false, "Expected vector field, but got " + metadata.FieldName + ", which isn't a vector");
 
-        return new MultiVectorSearchMatch(this, metadata, vectors.ToArray(), minimumMatch, numberOfCandidates, isExact, isSingleVectorSearch, filterQuery, scanningThreshold);
+            if (vectorsByHash.TryGetValue(reader.StoredField.Value.ToSpan(), out var vectorId) is false)
+                continue;
+
+            var vectorSpan = Hnsw.NodeReader.ReadVector(vectorId, searchState);
+            vectors.Add(new VectorValue(null, vectorSpan.AsMemory()));
+        }
+
+        return vectors.Count switch
+        {
+            0 => EmptyMatch(),
+            1 => new VectorSearchMatch(this, metadata, vectors[0], minimumMatch, numberOfCandidates, isExact, isSingleVectorSearch, filterQuery, scanningThreshold),
+            _ => new MultiVectorSearchMatch(this, metadata, vectors.ToArray(), minimumMatch, numberOfCandidates, isExact, isSingleVectorSearch, filterQuery, scanningThreshold)
+        };
     }
 
     public MultiVectorSearchMatch MultiVectorSearch(in FieldMetadata metadata, in VectorValue[] vectorValues, float minimumMatch, in int numberOfCandidates, bool isExact, bool isSingleVectorSearch, IQueryMatch filterQuery = null, int scanningThreshold = 1024, Random random = null)
