@@ -1,5 +1,6 @@
 ﻿using System;
 using System.Diagnostics;
+using System.IO;
 using System.Runtime.CompilerServices;
 using System.Runtime.Intrinsics;
 using Sparrow.Binary;
@@ -24,7 +25,6 @@ public unsafe struct FastPForDecoder : IDisposable
     private ByteStringContext<ByteStringMemoryCache>.InternalScope _exceptionsScope;
     private Vector256<long> _prev;
     private ByteString _buffer;
-    private NativeList<long> _bigDeltaOffsets;
     private int NumberOfIntegersInBuffer => _buffer.Length / sizeof(uint);
 
     public FastPForDecoder(ByteStringContext allocator)
@@ -33,7 +33,6 @@ public unsafe struct FastPForDecoder : IDisposable
         const int initialExceptionsSize = 1024;
         _exceptionsScope = allocator.Allocate(initialExceptionsSize * sizeof(uint), out _buffer);
         _exceptions = (uint*)_buffer.Ptr;
-        _bigDeltaOffsets.Initialize(allocator);
     }
 
     public void MarkInvalid()
@@ -105,8 +104,9 @@ public unsafe struct FastPForDecoder : IDisposable
         var sharedPrefixMask = Vector256.Create<long>(_sharedPrefix);
 
         var bigDeltaStart = 0;
-        ref var bigDeltaOffsets = ref _bigDeltaOffsets;
-        bigDeltaOffsets.Clear();
+        // a block has at most one big-delta marker per group of four values
+        var bigDeltaOffsets = stackalloc long[256 / Vector256<long>.Count];
+        var bigDeltaCount = 0;
         var buffer = stackalloc uint[256];
         int read = 0;
         Span<long> outputSpan = new Span<long>(output, outputCount);
@@ -119,8 +119,9 @@ public unsafe struct FastPForDecoder : IDisposable
             switch (numOfBits)
             {
                 case FastPForEncoder.BiggerThanMaxMarker:
-                    if (bigDeltaOffsets.TryAdd((long)_metadata) == false)
-                        bigDeltaOffsets.Add(_allocator, (long)_metadata);
+                    if (bigDeltaCount == 256 / Vector256<long>.Count)
+                        throw new InvalidDataException("A block has more big-delta markers than groups of values");
+                    bigDeltaOffsets[bigDeltaCount++] = (long)_metadata;
                     // we don't need to worry about block fit, because we are ensured that we have at least
                     // 256 items to read into the output here, and these marker are for the next blcok
                     
@@ -177,9 +178,9 @@ public unsafe struct FastPForDecoder : IDisposable
             }
 
             var expectedBufferIndex = -1;
-            if ((bigDeltaOffsets.Count - bigDeltaStart) > 0)
+            if ((bigDeltaCount - bigDeltaStart) > 0)
             {
-                expectedBufferIndex = *(byte*)bigDeltaOffsets.RawItems[bigDeltaStart];
+                expectedBufferIndex = *(byte*)bigDeltaOffsets[bigDeltaStart];
             }
 
             for (int i = 0; i + Vector256<uint>.Count <= 256; i += Vector256<uint>.Count)
@@ -187,29 +188,29 @@ public unsafe struct FastPForDecoder : IDisposable
                 var (a, b) = Vector256.Widen(Vector256.Load(buffer + i));
                 if (expectedBufferIndex == i)
                 {
-                    a |= GetDeltaHighBits(ref bigDeltaOffsets, ref bigDeltaStart);
+                    a |= GetDeltaHighBits(bigDeltaOffsets, bigDeltaCount, ref bigDeltaStart);
                 }
                 PrefixSumAndStoreToOutput(a, ref _prev);
                 if (expectedBufferIndex == i + 4)
                 {
-                    b |= GetDeltaHighBits(ref bigDeltaOffsets, ref bigDeltaStart);
+                    b |= GetDeltaHighBits(bigDeltaOffsets, bigDeltaCount, ref bigDeltaStart);
                 }
                 PrefixSumAndStoreToOutput(b, ref _prev);
             }
 
             bigDeltaStart = 0;
-            bigDeltaOffsets.Clear();
+            bigDeltaCount = 0;
 
-            Vector256<ulong> GetDeltaHighBits(ref NativeList<long> bigDeltaOffsets, ref int index)
+            Vector256<ulong> GetDeltaHighBits(long* bigDeltaOffsets, int bigDeltaCount, ref int index)
             {
-                var ptr = (byte*)bigDeltaOffsets.RawItems[index] + 1;
+                var ptr = (byte*)bigDeltaOffsets[index] + 1;
                 index++;
 
                 Vector256<int> highBitsDelta = Vector128.Load(ptr).AsInt32().ToVector256();
 
-                if ((bigDeltaOffsets.Count - index) > 0)
+                if ((bigDeltaCount - index) > 0)
                 {
-                    expectedBufferIndex = *(byte*)bigDeltaOffsets.RawItems[index];
+                    expectedBufferIndex = *(byte*)bigDeltaOffsets[index];
                 }
                 else
                 {
@@ -244,7 +245,6 @@ public unsafe struct FastPForDecoder : IDisposable
     public void Dispose()
     {
         _exceptionsScope.Dispose();
-        _bigDeltaOffsets.Dispose(_allocator);
     }
 
     public static long ReadStart(byte* p)

@@ -199,8 +199,7 @@ public readonly unsafe struct PostingListLeafPage
                 return true; // nothing to do here
             
             var buffer = stackalloc long[MinimumSizeOfBuffer];
-            // we *copy* the reader to do the search without modifying 
-            //  the original position
+            // the copy searches without moving the original; it shares the exceptions buffer, which only Init grows
             var innerReader = _reader.Decoder;
             while (true)
             {
