@@ -647,7 +647,7 @@ namespace Sparrow.Compression
         [MethodImpl(MethodImplOptions.AggressiveInlining )]
         public static int WriteMany<T>(Span<byte> dest, ReadOnlySpan<T> values, int pos = 0) where T : unmanaged
         {
-            if ((dest.Length - pos) < (Unsafe.SizeOf<T>() + 1) * values.Length)
+            if ((dest.Length - pos) < MaximumSizeOf<T>() * values.Length)
                 ThrowNotEnoughOutputSpace();
 
             int startPos = pos;
