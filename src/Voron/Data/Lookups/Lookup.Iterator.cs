@@ -65,6 +65,7 @@ namespace Voron.Data.Lookups
                 }
 
                 var lookupKey = (TLookupKey)(object)key;
+                _isFinished = false;
                 _tree.FindPageFor(ref lookupKey, ref _cursor);
 
                 ref var state = ref _cursor._stk[_cursor._pos];
@@ -280,6 +281,7 @@ namespace Voron.Data.Lookups
                 }
 
                 var lookupKey = (TLookupKey)(object)key;
+                _isFinished = false;
                 _tree.FindPageFor(ref lookupKey, ref _cursor);
 
                 ref var state = ref _cursor._stk[_cursor._pos];
