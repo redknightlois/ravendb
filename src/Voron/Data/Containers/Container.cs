@@ -951,7 +951,12 @@ namespace Voron.Data.Containers
                 }
 
                 if (maybe.HasEnoughSpaceFor(size + MinimumAdditionalFreeSpaceToConsider) == false)
-                    continue;
+                {
+                    // deleted items leave holes that count as contiguous space only after a defrag
+                    maybe.Defrag(llt);
+                    if (maybe.HasEnoughSpaceFor(size + MinimumAdditionalFreeSpaceToConsider) == false)
+                        continue;
+                }
 
                 // we register it as the next free page
                 rootContainer.UpdateNextFreePage(page.PageNumber);
@@ -998,6 +1003,7 @@ namespace Voron.Data.Containers
                 {
                     _hasPersistentIt = true;
                     _persistentEnum = _txState.GetFreePages(_llt).Iterate();
+                    _persistentEnum.Reset();
                 }
 
                 while (_persistentEnum.MoveNext(out Int64LookupKey key, out var pageLevelMetadata, out _))
