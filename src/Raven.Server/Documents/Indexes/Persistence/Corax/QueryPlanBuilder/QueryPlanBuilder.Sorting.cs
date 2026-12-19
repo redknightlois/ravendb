@@ -66,6 +66,9 @@ internal static partial class QueryPlanBuilder
         if (exec.VectorSelects[0].IsNegated)
             return false; // a negated vector ("not near") has no similarity order to stream
 
+        if (exec.SpatialFilters is { } spatialFilters && Array.Exists(spatialFilters, x => x.Clause.IsNegated))
+            return false; // a negated post filter wraps the vector match and returns its entries in entry id order
+
         if (bp.Index is not { HasBoostedFields: false }  || bp.Metadata.HasBoost || bp.IndexSearcher.DocumentsAreBoosted)
             return false; // we have to sort for boosting
 

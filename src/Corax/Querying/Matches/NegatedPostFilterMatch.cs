@@ -34,7 +34,7 @@ public sealed class NegatedPostFilterMatch : IQueryMatch, IDisposable
 
     public long Count => _universe.Count; // Intentional upper-bound estimate
 
-    public bool IsBoosting => false;
+    public bool IsBoosting => _universe.IsBoosting;
 
     private void EnsureInitialized()
     {
@@ -66,14 +66,10 @@ public sealed class NegatedPostFilterMatch : IQueryMatch, IDisposable
         return _result.Fill(matches);
     }
 
-    // A negated post-filter carries no similarity score.
-    public void Score(Span<long> matches, Span<float> scores, float boostFactor)
-    {
-    }
+    // The negated clauses only remove entries, so every entry keeps the score its universe gives it.
+    public void Score(Span<long> matches, Span<float> scores, float boostFactor) => _universe.Score(matches, scores, boostFactor);
 
-    public void ScoreSorted(Span<long> matches, Span<float> scores, float boostFactor)
-    {
-    }
+    public void ScoreSorted(Span<long> matches, Span<float> scores, float boostFactor) => _universe.ScoreSorted(matches, scores, boostFactor);
 
     // Side-effect free: must not call EnsureInitialized, since Inspect() can run without the match ever executing.
     public QueryInspectionNode Inspect()
