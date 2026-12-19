@@ -1751,8 +1751,16 @@ public sealed unsafe partial class Lookup<TLookupKey> : IPrepareForCommit
         FindPageFor(ref lookupKey, ref _internalCursor);
         ref var state = ref _internalCursor._stk[_internalCursor._pos];
         state.LastSearchPosition = 0;
+        long previousKey = 0;
         for (int i = 0; i < keys.Length; i++)
         {
+            if (i > 0 && keys[i] == previousKey)
+            {
+                terms[i] = terms[i - 1];
+                continue;
+            }
+
+            previousKey = keys[i];
             lookupKey = TLookupKey.FromLong<TLookupKey>(keys[i]);
             int from = state.LastSearchPosition >= 0 ? state.LastSearchPosition : ~state.LastSearchPosition;
             // Gallop forward from that position instead of rescanning the whole page: dense runs cost ~1 decode / key
