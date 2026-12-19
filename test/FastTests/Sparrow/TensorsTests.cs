@@ -645,7 +645,7 @@ namespace FastTests.Sparrow
                 paths.Add(Functions.Vectorized128.CosineSimilarityIntegers);
 
             var random = new Random(3);
-            foreach (var length in new[] { 32, 33, 47, 48, 63, 64, 65, 384, 1031, 4096 })
+            foreach (var length in new[] { 32, 33, 47, 48, 63, 64, 65, 384, 1031, 4096, (1 << 18) + 33 })
             {
                 var a = Enumerable.Range(0, length).Select(_ => (sbyte)random.Next(sbyte.MinValue, sbyte.MaxValue + 1)).ToArray();
                 var b = Enumerable.Range(0, length).Select(_ => (sbyte)random.Next(sbyte.MinValue, sbyte.MaxValue + 1)).ToArray();

@@ -13,6 +13,9 @@ namespace Sparrow.Server.Tensors
 {
     public static class Functions
     {
+        // An int8 product is at most 2^14 in magnitude, so the int lanes of a block of this many bytes, and their sum, stay within 2^30.
+        private const int Int8BlockSize = 1 << 16;
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static T CosineDistance<T>(ReadOnlySpan<T> a, ReadOnlySpan<T> b)
             where T : unmanaged, IFloatingPoint<T>, IRootFunctions<T>, INumber<T>
@@ -1005,49 +1008,42 @@ namespace Sparrow.Server.Tensors
                 if (Avx512BW.IsSupported == false || Avx512F.IsSupported == false)
                     throw new NotSupportedException("This method should not be called on the current architecture");
 
-                // 1) 512-bit accumulators for ab, a2, b2
-                var abVec = Vector512<int>.Zero;
-                var a2Vec = Vector512<int>.Zero;
-                var b2Vec = Vector512<int>.Zero;
-
-                int i = a.Length;
-
                 ref sbyte aRef = ref MemoryMarshal.GetReference(a);
                 ref sbyte bRef = ref MemoryMarshal.GetReference(b);
 
-            Loop:
+                long ab = 0, a2 = 0, b2 = 0;
+                int i = 0;
+                while (i + Vector256<sbyte>.Count <= a.Length)
+                {
+                    // 1) 512-bit accumulators for ab, a2, b2
+                    var abVec = Vector512<int>.Zero;
+                    var a2Vec = Vector512<int>.Zero;
+                    var b2Vec = Vector512<int>.Zero;
 
-                // 2) load full 32-byte block
-                Vector512<short> aVec = Avx512BW.ConvertToVector512Int16(Vector256.LoadUnsafe(ref aRef));
-                Vector512<short> bVec = Avx512BW.ConvertToVector512Int16(Vector256.LoadUnsafe(ref bRef));
+                    for (int end = Math.Min(i + Int8BlockSize, a.Length - Vector256<sbyte>.Count + 1); i < end; i += Vector256<sbyte>.Count)
+                    {
+                        // 2) load full 32-byte block
+                        Vector512<short> aVec = Avx512BW.ConvertToVector512Int16(Vector256.LoadUnsafe(ref aRef, (nuint)i));
+                        Vector512<short> bVec = Avx512BW.ConvertToVector512Int16(Vector256.LoadUnsafe(ref bRef, (nuint)i));
 
-                // 3) multiply-add pairs: i16×i16→i32
-                abVec = Avx512F.Add(abVec, Avx512BW.MultiplyAddAdjacent(aVec, bVec));
-                a2Vec = Avx512F.Add(a2Vec, Avx512BW.MultiplyAddAdjacent(aVec, aVec));
-                b2Vec = Avx512F.Add(b2Vec, Avx512BW.MultiplyAddAdjacent(bVec, bVec));
+                        // 3) multiply-add pairs: i16×i16→i32
+                        abVec = Avx512F.Add(abVec, Avx512BW.MultiplyAddAdjacent(aVec, bVec));
+                        a2Vec = Avx512F.Add(a2Vec, Avx512BW.MultiplyAddAdjacent(aVec, aVec));
+                        b2Vec = Avx512F.Add(b2Vec, Avx512BW.MultiplyAddAdjacent(bVec, bVec));
+                    }
 
-                i -= Vector256<sbyte>.Count;
-                aRef = ref Unsafe.Add(ref aRef, Vector256<sbyte>.Count);
-                bRef = ref Unsafe.Add(ref bRef, Vector256<sbyte>.Count);
-
-                if (i >= Vector256<sbyte>.Count)
-                    goto Loop;
-
-                // 4) horizontal reductions
-                int ab = Vector512.Sum(abVec);
-                int a2 = Vector512.Sum(a2Vec);
-                int b2 = Vector512.Sum(b2Vec);
+                    // 4) horizontal reductions
+                    ab += Vector512.Sum(abVec);
+                    a2 += Vector512.Sum(a2Vec);
+                    b2 += Vector512.Sum(b2Vec);
+                }
 
                 // Tail loop for remaining elements
-                while (i > 0)
+                for (; i < a.Length; i++)
                 {
-                    ab += aRef * bRef;
-                    a2 += aRef * aRef;
-                    b2 += bRef * bRef;
-
-                    i--;
-                    aRef = ref Unsafe.Add(ref aRef, 1);
-                    bRef = ref Unsafe.Add(ref bRef, 1);
+                    ab += a[i] * b[i];
+                    a2 += a[i] * a[i];
+                    b2 += b[i] * b[i];
                 }
 
                 // Special cases
@@ -1104,44 +1100,39 @@ namespace Sparrow.Server.Tensors
                 if (Dp.IsSupported == false)
                     throw new NotSupportedException("This method should not be called on the current architecture");
 
-                Vector128<int> abVec = Vector128<int>.Zero;
-                Vector128<int> a2Vec = Vector128<int>.Zero;
-                Vector128<int> b2Vec = Vector128<int>.Zero;
-
-                int i = a.Length;
-
                 ref sbyte aRef = ref MemoryMarshal.GetReference(a);
                 ref sbyte bRef = ref MemoryMarshal.GetReference(b);
-                
-                Loop:
-                
-                // Load 16 signed-bytes from each span
-                Vector128<sbyte> aVec = Vector128.LoadUnsafe(ref aRef);
-                Vector128<sbyte> bVec = Vector128.LoadUnsafe(ref bRef);
 
-                // 4 × dot-product accumulating per 4 lanes
-                abVec = Dp.DotProduct(abVec, aVec, bVec);
-                a2Vec = Dp.DotProduct(a2Vec, aVec, aVec);
-                b2Vec = Dp.DotProduct(b2Vec, bVec, bVec);
-
-                i -= Vector128<sbyte>.Count;
-                aRef = ref Unsafe.Add(ref aRef, Vector128<sbyte>.Count);
-                bRef = ref Unsafe.Add(ref bRef, Vector128<sbyte>.Count);
-                if (i >= Vector128<sbyte>.Count)
-                    goto Loop;
-
-                int ab = Vector128.Sum(abVec);
-                int a2 = Vector128.Sum(a2Vec);
-                int b2 = Vector128.Sum(b2Vec);
-                while (i > 0)
+                long ab = 0, a2 = 0, b2 = 0;
+                int i = 0;
+                while (i + Vector128<sbyte>.Count <= a.Length)
                 {
-                    ab += aRef * bRef;
-                    a2 += aRef * aRef;
-                    b2 += bRef * bRef;
+                    Vector128<int> abVec = Vector128<int>.Zero;
+                    Vector128<int> a2Vec = Vector128<int>.Zero;
+                    Vector128<int> b2Vec = Vector128<int>.Zero;
 
-                    i--;
-                    aRef = ref Unsafe.Add(ref aRef, 1);
-                    bRef = ref Unsafe.Add(ref bRef, 1);
+                    for (int end = Math.Min(i + Int8BlockSize, a.Length - Vector128<sbyte>.Count + 1); i < end; i += Vector128<sbyte>.Count)
+                    {
+                        // Load 16 signed-bytes from each span
+                        Vector128<sbyte> aVec = Vector128.LoadUnsafe(ref aRef, (nuint)i);
+                        Vector128<sbyte> bVec = Vector128.LoadUnsafe(ref bRef, (nuint)i);
+
+                        // 4 × dot-product accumulating per 4 lanes
+                        abVec = Dp.DotProduct(abVec, aVec, bVec);
+                        a2Vec = Dp.DotProduct(a2Vec, aVec, aVec);
+                        b2Vec = Dp.DotProduct(b2Vec, bVec, bVec);
+                    }
+
+                    ab += Vector128.Sum(abVec);
+                    a2 += Vector128.Sum(a2Vec);
+                    b2 += Vector128.Sum(b2Vec);
+                }
+
+                for (; i < a.Length; i++)
+                {
+                    ab += a[i] * b[i];
+                    a2 += a[i] * a[i];
+                    b2 += b[i] * b[i];
                 }
 
                 // Special cases
@@ -1167,19 +1158,25 @@ namespace Sparrow.Server.Tensors
                 ref sbyte aRef = ref MemoryMarshal.GetReference(a);
                 ref sbyte bRef = ref MemoryMarshal.GetReference(b);
 
-                // A step adds at most 2^16 to an int lane, and the four lanes sum within an int for spans shorter than 128 KB.
-                Vector128<int> abVec = default, a2Vec = default, b2Vec = default;
+                long ab = 0, a2 = 0, b2 = 0;
                 int i = 0;
-                for (; i + Vector128<sbyte>.Count <= a.Length; i += Vector128<sbyte>.Count)
+                while (i + Vector128<sbyte>.Count <= a.Length)
                 {
-                    var (aLo, aHi) = Vector128.Widen(Vector128.LoadUnsafe(ref aRef, (nuint)i));
-                    var (bLo, bHi) = Vector128.Widen(Vector128.LoadUnsafe(ref bRef, (nuint)i));
-                    abVec += MultiplyAddAdjacent(aLo, bLo) + MultiplyAddAdjacent(aHi, bHi);
-                    a2Vec += MultiplyAddAdjacent(aLo, aLo) + MultiplyAddAdjacent(aHi, aHi);
-                    b2Vec += MultiplyAddAdjacent(bLo, bLo) + MultiplyAddAdjacent(bHi, bHi);
+                    Vector128<int> abVec = default, a2Vec = default, b2Vec = default;
+                    for (int end = Math.Min(i + Int8BlockSize, a.Length - Vector128<sbyte>.Count + 1); i < end; i += Vector128<sbyte>.Count)
+                    {
+                        var (aLo, aHi) = Vector128.Widen(Vector128.LoadUnsafe(ref aRef, (nuint)i));
+                        var (bLo, bHi) = Vector128.Widen(Vector128.LoadUnsafe(ref bRef, (nuint)i));
+                        abVec += MultiplyAddAdjacent(aLo, bLo) + MultiplyAddAdjacent(aHi, bHi);
+                        a2Vec += MultiplyAddAdjacent(aLo, aLo) + MultiplyAddAdjacent(aHi, aHi);
+                        b2Vec += MultiplyAddAdjacent(bLo, bLo) + MultiplyAddAdjacent(bHi, bHi);
+                    }
+
+                    ab += Vector128.Sum(abVec);
+                    a2 += Vector128.Sum(a2Vec);
+                    b2 += Vector128.Sum(b2Vec);
                 }
 
-                int ab = Vector128.Sum(abVec), a2 = Vector128.Sum(a2Vec), b2 = Vector128.Sum(b2Vec);
                 for (; i < a.Length; i++)
                 {
                     ab += a[i] * b[i];
@@ -1486,63 +1483,56 @@ namespace Sparrow.Server.Tensors
                 if (Avx2.IsSupported == false)
                     throw new NotSupportedException("This method should not be called on the current architecture");
 
-                //  Prepare six 256-bit accumulators: low/high lanes for ab, a2, b2
-                Vector256<int> abLo = Vector256<int>.Zero, abHi = Vector256<int>.Zero;
-                Vector256<int> a2Lo = Vector256<int>.Zero, a2Hi = Vector256<int>.Zero;
-                Vector256<int> b2Lo = Vector256<int>.Zero, b2Hi = Vector256<int>.Zero;
-
-                int i = a.Length;
-
                 ref sbyte aRef = ref MemoryMarshal.GetReference(a);
                 ref sbyte bRef = ref MemoryMarshal.GetReference(b);
 
-                Loop:
-                // Load 32 signed-bytes from each span
-                Vector256<sbyte> aVec = Vector256.LoadUnsafe(ref aRef);
-                Vector256<sbyte> bVec = Vector256.LoadUnsafe(ref bRef);
+                long ab = 0, a2 = 0, b2 = 0;
+                int i = 0;
+                while (i + Vector256<sbyte>.Count <= a.Length)
+                {
+                    //  Prepare six 256-bit accumulators: low/high lanes for ab, a2, b2
+                    Vector256<int> abLo = Vector256<int>.Zero, abHi = Vector256<int>.Zero;
+                    Vector256<int> a2Lo = Vector256<int>.Zero, a2Hi = Vector256<int>.Zero;
+                    Vector256<int> b2Lo = Vector256<int>.Zero, b2Hi = Vector256<int>.Zero;
 
-                // Unpack signed‐byte → signed‐short for low/high 128‐bit lanes
-                Vector256<short> aVecLo = Avx2.ConvertToVector256Int16(aVec.GetLower());
-                Vector256<short> aVecHi = Avx2.ConvertToVector256Int16(aVec.GetUpper());
-                Vector256<short> bVecLo = Avx2.ConvertToVector256Int16(bVec.GetLower());
-                Vector256<short> bVecHi = Avx2.ConvertToVector256Int16(bVec.GetUpper());
+                    for (int end = Math.Min(i + Int8BlockSize, a.Length - Vector256<sbyte>.Count + 1); i < end; i += Vector256<sbyte>.Count)
+                    {
+                        // Load 32 signed-bytes from each span
+                        Vector256<sbyte> aVec = Vector256.LoadUnsafe(ref aRef, (nuint)i);
+                        Vector256<sbyte> bVec = Vector256.LoadUnsafe(ref bRef, (nuint)i);
 
-                // Multiply‐add adjacent pairs: produces four i32 results per 128‐bit lane
+                        // Unpack signed‐byte → signed‐short for low/high 128‐bit lanes
+                        Vector256<short> aVecLo = Avx2.ConvertToVector256Int16(aVec.GetLower());
+                        Vector256<short> aVecHi = Avx2.ConvertToVector256Int16(aVec.GetUpper());
+                        Vector256<short> bVecLo = Avx2.ConvertToVector256Int16(bVec.GetLower());
+                        Vector256<short> bVecHi = Avx2.ConvertToVector256Int16(bVec.GetUpper());
 
-                // Perform i16×i16→i32 multiply-add on adjacent pairs:
-                //    - ab += a * b
-                //    - a2 += a * a
-                //    - b2 += b * b
-                abLo = Avx2.Add(abLo, Avx2.MultiplyAddAdjacent(aVecLo, bVecLo));
-                abHi = Avx2.Add(abHi, Avx2.MultiplyAddAdjacent(aVecHi, bVecHi));
+                        // Perform i16×i16→i32 multiply-add on adjacent pairs:
+                        //    - ab += a * b
+                        //    - a2 += a * a
+                        //    - b2 += b * b
+                        abLo = Avx2.Add(abLo, Avx2.MultiplyAddAdjacent(aVecLo, bVecLo));
+                        abHi = Avx2.Add(abHi, Avx2.MultiplyAddAdjacent(aVecHi, bVecHi));
 
-                a2Lo = Avx2.Add(a2Lo, Avx2.MultiplyAddAdjacent(aVecLo, aVecLo));
-                a2Hi = Avx2.Add(a2Hi, Avx2.MultiplyAddAdjacent(aVecHi, aVecHi));
+                        a2Lo = Avx2.Add(a2Lo, Avx2.MultiplyAddAdjacent(aVecLo, aVecLo));
+                        a2Hi = Avx2.Add(a2Hi, Avx2.MultiplyAddAdjacent(aVecHi, aVecHi));
 
-                b2Lo = Avx2.Add(b2Lo, Avx2.MultiplyAddAdjacent(bVecLo, bVecLo));
-                b2Hi = Avx2.Add(b2Hi, Avx2.MultiplyAddAdjacent(bVecHi, bVecHi));
+                        b2Lo = Avx2.Add(b2Lo, Avx2.MultiplyAddAdjacent(bVecLo, bVecLo));
+                        b2Hi = Avx2.Add(b2Hi, Avx2.MultiplyAddAdjacent(bVecHi, bVecHi));
+                    }
 
-                i -= Vector256<sbyte>.Count;
-                aRef = ref Unsafe.Add(ref aRef, Vector256<sbyte>.Count);
-                bRef = ref Unsafe.Add(ref bRef, Vector256<sbyte>.Count);
-                if (i >= Vector256<sbyte>.Count)
-                    goto Loop;
-
-                // Horizontal reduction across the two 128‐bit halves
-                int ab = Vector256.Sum(Avx2.Add(abLo, abHi));
-                int a2 = Vector256.Sum(Avx2.Add(a2Lo, a2Hi));
-                int b2 = Vector256.Sum(Avx2.Add(b2Lo, b2Hi));
+                    // Horizontal reduction across the two 128‐bit halves
+                    ab += Vector256.Sum(Avx2.Add(abLo, abHi));
+                    a2 += Vector256.Sum(Avx2.Add(a2Lo, a2Hi));
+                    b2 += Vector256.Sum(Avx2.Add(b2Lo, b2Hi));
+                }
 
                 // Tail loop for remaining elements
-                while (i > 0)
+                for (; i < a.Length; i++)
                 {
-                    ab += aRef * bRef;
-                    a2 += aRef * aRef;
-                    b2 += bRef * bRef;
-
-                    i--;
-                    aRef = ref Unsafe.Add(ref aRef, 1);
-                    bRef = ref Unsafe.Add(ref bRef, 1);
+                    ab += a[i] * b[i];
+                    a2 += a[i] * a[i];
+                    b2 += b[i] * b[i];
                 }
 
                 // Special cases
