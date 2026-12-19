@@ -359,7 +359,7 @@ namespace Sparrow.Compression
                 return result;
 
             ThrowInvalidShift();
-            return (T)(object)-1;
+            return default;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -418,7 +418,7 @@ namespace Sparrow.Compression
 
                 if (typeof(T) == typeof(bool))
                     return (T)(object)(b == 1);
-                return (T)(object)b;
+                return typeof(T) == typeof(sbyte) ? (T)(object)(sbyte)b : (T)(object)b;
             }
 
             offset = 0;
@@ -472,7 +472,7 @@ namespace Sparrow.Compression
 
             Error:
                 success = false;
-                return (T)(object)-1;
+                return default;
             }
 
             throw new NotSupportedException("Unsupported type.");
@@ -489,7 +489,7 @@ namespace Sparrow.Compression
 
                 if (typeof(T) == typeof(bool))
                     return (T)(object)(inputRef == 1);
-                return (T)(object)inputRef;
+                return typeof(T) == typeof(sbyte) ? (T)(object)(sbyte)inputRef : (T)(object)inputRef;
             }
 
             offset = 0;
@@ -541,7 +541,7 @@ namespace Sparrow.Compression
 
             Error:
             success = false;
-            return (T)(object)-1;
+            return default;
         }
 
 
@@ -624,7 +624,7 @@ namespace Sparrow.Compression
 
         Fail:
             ThrowInvalidShift();
-            return (T)(object)-1;
+            return default;
         }
 
         private static void ThrowNotSupportedException<T>()
