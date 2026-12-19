@@ -217,13 +217,6 @@ namespace Sparrow.Server.Tensors
             where T : unmanaged, IRootFunctions<T>, INumber<T>
             where TResult : unmanaged, IFloatingPoint<TResult>, IRootFunctions<TResult>, INumber<TResult>
         {
-            if (Sse2.IsSupported)
-                return Vectorized256.CosineSimilarityNormalizeSse<T, TResult>(ab, a2, b2);
-
-            if (AdvInstructionSet.Arm.IsSupported)
-                return Vectorized128.CosineSimilarityNormalizeNeon<T, TResult>(ab, a2, b2);
-
-            // Fallback to the serial implementation if SIMD is not supported
             return Serial.CosineSimilarityNormalize<T, TResult>(ab, a2, b2);
         }
 
@@ -487,38 +480,7 @@ namespace Sparrow.Server.Tensors
                 if (ab == 0)
                     return 0; // Orthogonal or one zero: distance = 1, similarity 0
 
-                // Normalization
-                // Create a 128-bit vector with a2 in the high lane and b2 in the low lane.
-                // Note: _mm_set_pd(a2, b2) in C sets lane1=a2 and lane0=b2.
-                // In .NET, Vector128.Create(x, y) sets lane0 = x and lane1 = y.
-                // So we swap the order.
-                var squares = Vector128.Create((double)b2, (double)a2);
-
-                // Compute approximate reciprocal square root (single precision).
-                var rsqrts = Sse2.ConvertToVector128Double(
-                    Sse.ReciprocalSqrt(
-                        Sse2.ConvertToVector128Single(squares))
-                );
-
-                // Newton-Raphson iteration for reciprocal square root:
-                // https://en.wikipedia.org/wiki/Newton%27s_method
-                rsqrts = Sse2.Add(
-                    Sse2.Multiply(Vector128.Create(1.5d), rsqrts),
-                    Sse2.Multiply(
-                        Sse2.Multiply(
-                            Sse2.Multiply(squares, Vector128.Create(-0.5d)),
-                            rsqrts),
-                        Sse2.Multiply(rsqrts, rsqrts)
-                    )
-                );
-
-                // Extract the results.
-                // According to our lane ordering:
-                //   - Lane 0 contains b2 reciprocal.
-                //   - Lane 1 contains a2 reciprocal.
-                double b2Reciprocal = rsqrts.ToScalar(); // lane 0
-                double a2Reciprocal = Sse2.UnpackHigh(rsqrts, rsqrts).ToScalar(); // lane 1
-                return  ab * a2Reciprocal * b2Reciprocal;
+                return CosineSimilarityNormalize<float, double>(ab, a2, b2);
             }
 
             /// <summary>
@@ -691,24 +653,7 @@ namespace Sparrow.Server.Tensors
                 if (ab == 0)
                     return 0; // Orthogonal or one zero: distance = 1, similarity 0
 
-                // Create vector with the squared magnitudes
-                var squares = Vector64.Create(float.CreateTruncating(b2), float.CreateTruncating(a2));
-
-                // Compute reciprocal square root approximation
-                Vector64<float> rsqrts = AdvSimd.ReciprocalSquareRootEstimate(squares);
-
-                // Perform two rounds of Newton-Raphson refinement for better accuracy
-                // Formula: rsqrt_new = rsqrt * (1.5 - 0.5 * x * rsqrt^2)
-                // Which can be rewritten as: rsqrt * vrsqrts(x * rsqrt, rsqrt)
-                rsqrts = AdvSimd.Multiply(rsqrts, AdvSimd.ReciprocalSquareRootStep(AdvSimd.Multiply(squares, rsqrts), rsqrts));
-                rsqrts = AdvSimd.Multiply(rsqrts, AdvSimd.ReciprocalSquareRootStep(AdvSimd.Multiply(squares, rsqrts), rsqrts));
-
-                // Extract the refined reciprocal square roots
-                float rsqrtA = rsqrts.GetElement(0);
-                float rsqrtB = rsqrts.GetElement(1);
-
-                // Compute the cosine similarity
-                return ab * rsqrtA * rsqrtB;
+                return CosineSimilarityNormalize<float, double>(ab, a2, b2);
             }
 
 
@@ -767,38 +712,7 @@ namespace Sparrow.Server.Tensors
                 if (ab == 0)
                     return 0; // Orthogonal or one zero: distance = 1, similarity 0
 
-                // Normalization
-                // Create a 128-bit vector with a2 in the high lane and b2 in the low lane.
-                // Note: _mm_set_pd(a2, b2) in C sets lane1=a2 and lane0=b2.
-                // In .NET, Vector128.Create(x, y) sets lane0 = x and lane1 = y.
-                // So we swap the order.
-                var squares = Vector128.Create((double)b2, (double)a2);
-
-                // Compute approximate reciprocal square root (single precision).
-                var rsqrts = Sse2.ConvertToVector128Double(
-                    Sse.ReciprocalSqrt(
-                        Sse2.ConvertToVector128Single(squares))
-                );
-
-                // Newton-Raphson iteration for reciprocal square root:
-                // https://en.wikipedia.org/wiki/Newton%27s_method
-                rsqrts = Sse2.Add(
-                    Sse2.Multiply(Vector128.Create(1.5d), rsqrts),
-                    Sse2.Multiply(
-                        Sse2.Multiply(
-                            Sse2.Multiply(squares, Vector128.Create(-0.5d)),
-                            rsqrts),
-                        Sse2.Multiply(rsqrts, rsqrts)
-                    )
-                );
-
-                // Extract the results.
-                // According to our lane ordering:
-                //   - Lane 0 contains b2 reciprocal.
-                //   - Lane 1 contains a2 reciprocal.
-                double b2Reciprocal = rsqrts.ToScalar(); // lane 0
-                double a2Reciprocal = Sse2.UnpackHigh(rsqrts, rsqrts).ToScalar(); // lane 1
-                return ab * a2Reciprocal * b2Reciprocal;
+                return CosineSimilarityNormalize<double, double>(ab, a2, b2);
             }
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -856,24 +770,7 @@ namespace Sparrow.Server.Tensors
                 if (ab == 0)
                     return 0; // Orthogonal or one zero: distance = 1, similarity 0
 
-                // Create vector with the squared magnitudes
-                var squares = Vector64.Create(float.CreateTruncating(b2), float.CreateTruncating(a2));
-
-                // Compute reciprocal square root approximation
-                Vector64<float> rsqrts = AdvSimd.ReciprocalSquareRootEstimate(squares);
-
-                // Perform two rounds of Newton-Raphson refinement for better accuracy
-                // Formula: rsqrt_new = rsqrt * (1.5 - 0.5 * x * rsqrt^2)
-                // Which can be rewritten as: rsqrt * vrsqrts(x * rsqrt, rsqrt)
-                rsqrts = AdvSimd.Multiply(rsqrts, AdvSimd.ReciprocalSquareRootStep(AdvSimd.Multiply(squares, rsqrts), rsqrts));
-                rsqrts = AdvSimd.Multiply(rsqrts, AdvSimd.ReciprocalSquareRootStep(AdvSimd.Multiply(squares, rsqrts), rsqrts));
-
-                // Extract the refined reciprocal square roots
-                float rsqrtA = rsqrts.GetElement(0);
-                float rsqrtB = rsqrts.GetElement(1);
-
-                // Compute the cosine similarity
-                return ab * rsqrtA * rsqrtB;
+                return CosineSimilarityNormalize<double, double>(ab, a2, b2);
             }
 
 
@@ -1263,30 +1160,6 @@ namespace Sparrow.Server.Tensors
                 return (long)Vector.Sum((c0 + c1) + (c2 + c3));
             }
 
-            [MethodImpl(MethodImplOptions.AggressiveOptimization | MethodImplOptions.AggressiveInlining)]
-            internal static TResult CosineSimilarityNormalizeNeon<T, TResult>(T ab, T a2, T b2)
-                where T : unmanaged, IRootFunctions<T>, INumber<T>
-                where TResult : unmanaged, IFloatingPoint<TResult>, IRootFunctions<TResult>, INumber<TResult>
-            {
-                // Create vector with the squared magnitudes
-                var squares = Vector64.Create(float.CreateTruncating(b2), float.CreateTruncating(a2));
-
-                // Compute reciprocal square root approximation
-                Vector64<float> rsqrts = AdvSimd.ReciprocalSquareRootEstimate(squares);
-
-                // Perform two rounds of Newton-Raphson refinement for better accuracy
-                // Formula: rsqrt_new = rsqrt * (1.5 - 0.5 * x * rsqrt^2)
-                // Which can be rewritten as: rsqrt * vrsqrts(x * rsqrt, rsqrt)
-                rsqrts = AdvSimd.Multiply(rsqrts, AdvSimd.ReciprocalSquareRootStep(AdvSimd.Multiply(squares, rsqrts), rsqrts));
-                rsqrts = AdvSimd.Multiply(rsqrts, AdvSimd.ReciprocalSquareRootStep(AdvSimd.Multiply(squares, rsqrts), rsqrts));
-
-                // Extract the refined reciprocal square roots
-                float a2Reciprocal = rsqrts.GetElement(0);
-                float b2Reciprocal = rsqrts.GetElement(1);
-
-                return TResult.CreateTruncating(float.CreateTruncating(ab) * a2Reciprocal * b2Reciprocal);
-            }
-
             internal static long DotProductNibblesSve(ReadOnlySpan<byte> nibbles, ReadOnlySpan<short> even, ReadOnlySpan<short> odd)
             {
                 ref var l = ref MemoryMarshal.GetReference(nibbles);
@@ -1380,45 +1253,6 @@ namespace Sparrow.Server.Tensors
                 }
 
                 return (long)Vector256.Sum(counts) + Serial.HammingBitDistance(x[i..], y[i..]);
-            }
-
-            [MethodImpl(MethodImplOptions.AggressiveOptimization | MethodImplOptions.AggressiveInlining)]
-            internal static TResult CosineSimilarityNormalizeSse<T, TResult>(T ab, T a2, T b2)
-                where T : unmanaged, IRootFunctions<T>, INumber<T>
-                where TResult : unmanaged, IFloatingPoint<TResult>, IRootFunctions<TResult>, INumber<TResult>
-            {
-                // Create a 128-bit vector with a2 in the high lane and b2 in the low lane.
-                // Note: _mm_set_pd(a2, b2) in C sets lane1=a2 and lane0=b2.
-                // In .NET, Vector128.Create(x, y) sets lane0 = x and lane1 = y.
-                // So we swap the order.
-                var squares = Vector128.Create(double.CreateTruncating(b2), double.CreateTruncating(a2));
-
-                // Compute approximate reciprocal square root (single precision).
-                var rsqrts = Sse2.ConvertToVector128Double(
-                    Sse.ReciprocalSqrt(
-                        Sse2.ConvertToVector128Single(squares))
-                );
-
-                // Newton-Raphson iteration for reciprocal square root:
-                // https://en.wikipedia.org/wiki/Newton%27s_method
-                rsqrts = Sse2.Add(
-                    Sse2.Multiply(Vector128.Create(1.5d), rsqrts),
-                    Sse2.Multiply(
-                        Sse2.Multiply(
-                            Sse2.Multiply(squares, Vector128.Create(-0.5d)),
-                            rsqrts),
-                        Sse2.Multiply(rsqrts, rsqrts)
-                    )
-                );
-
-                // Extract the results.
-                // According to our lane ordering:
-                //   - Lane 0 contains b2 reciprocal.
-                //   - Lane 1 contains a2 reciprocal.
-                double b2Reciprocal = rsqrts.ToScalar(); // lane 0
-                double a2Reciprocal = Sse2.UnpackHigh(rsqrts, rsqrts).ToScalar(); // lane 1
-
-                return TResult.CreateTruncating(double.CreateTruncating(ab) * a2Reciprocal * b2Reciprocal);
             }
 
             [MethodImpl(MethodImplOptions.AggressiveOptimization | MethodImplOptions.AggressiveInlining)]
