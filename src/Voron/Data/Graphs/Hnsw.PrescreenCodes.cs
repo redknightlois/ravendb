@@ -1,5 +1,6 @@
 using System;
 using System.Buffers.Binary;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Numerics;
@@ -423,27 +424,20 @@ public partial class Hnsw
     /// with probability at most <see cref="FailureBudget"/>. A query without a filter is steered by the <see cref="Estimate"/> of each code instead, which the
     /// budget does not cover. Its buffers come from the allocator it is created with, so it must be disposed before the allocator is.
     /// </summary>
-    internal sealed unsafe class CodeScreen : IDisposable
+    internal sealed class CodeScreen : IDisposable
     {
         internal const double FailureBudget = 0.01;
 
         private readonly CodeQuery _query;
-        private readonly ByteStringContext _allocator;
         private long _maxNodeId;
-        // PERF: One bit per node id of the snapshot, so a mark is one bit test and set, with no hashing: the neighbors that a screened query rejected, or those
-        // that a steered query checked. Allocated at the first mark and kept across queries, which clear only the words that the query before set, so the
-        // clearing follows the marks and not the graph.
-        private ulong* _marks;
-        private long _words;
-        private ByteStringContext<ByteStringMemoryCache>.InternalScope _marksScope;
-        private ContextBoundNativeList<int> _setWords;
+        // The neighbors that a screened query rejected, or those that a steered query checked. PERF: the set holds only the marked ids, so a query pays for its
+        // marks and not for the nodes of the snapshot, at one hash probe per check.
+        private readonly HashSet<long> _marks = new();
 
         public CodeScreen(CodeParameters parameters, ByteStringContext allocator)
         {
             Margin = CodeParameters.Margin(parameters.Dimensions);
             _query = new CodeQuery(parameters, allocator);
-            _allocator = allocator;
-            _setWords = new ContextBoundNativeList<int>(allocator);
         }
 
         // A larger working set admits more neighbors before it settles. A traversal that spends the cap loses part of the saving, never correctness.
@@ -485,16 +479,7 @@ public partial class Hnsw
             Rejected = 0;
             Descending = false;
             _query.Prepare(tensor, FailureBudget / cap);
-
-            foreach (var word in _setWords.ToSpan())
-                _marks[word] = 0;
-            _setWords.Clear();
-            if (_marks != null && maxNodeId >> 6 >= _words)
-            {
-                _marksScope.Dispose();
-                _marks = null;
-            }
-
+            _marks.Clear();
             _maxNodeId = maxNodeId;
             return this;
         }
@@ -514,39 +499,13 @@ public partial class Hnsw
         }
 
         /// <summary>True when the id is marked. An id outside the snapshot, negative ones included, never is.</summary>
-        public bool IsMarked(long nodeId)
-        {
-            // The unsigned comparison puts a negative id above every id of the snapshot.
-            if (_marks == null || (ulong)nodeId > (ulong)_maxNodeId)
-                return false;
-
-            // One bit per id: word id / 64 holds it, at bit id % 64.
-            return (_marks[nodeId >> 6] & (1UL << (int)(nodeId & 63))) != 0;
-        }
+        public bool IsMarked(long nodeId) => _marks.Contains(nodeId);
 
         /// <summary>Marks the id; false when it was marked already. An id outside the snapshot is never marked, so it always reads as new: the resolution of the node reports it.</summary>
         public bool Mark(long nodeId)
         {
-            if ((ulong)nodeId > (ulong)_maxNodeId)
-                return true;
-
-            if (_marks == null)
-            {
-                _words = (_maxNodeId >> 6) + 1;
-                _marksScope = _allocator.Allocate(checked((int)_words * sizeof(ulong)), out ByteString bits);
-                bits.ToSpan().Clear();
-                _marks = (ulong*)bits.Ptr;
-            }
-
-            ref var word = ref _marks[nodeId >> 6];
-            ulong bit = 1UL << (int)(nodeId & 63);
-            if ((word & bit) != 0)
-                return false;
-
-            if (word == 0)
-                _setWords.Add((int)(nodeId >> 6));
-            word |= bit;
-            return true;
+            // The unsigned comparison puts a negative id above every id of the snapshot.
+            return (ulong)nodeId > (ulong)_maxNodeId || _marks.Add(nodeId);
         }
 
         public double Estimate(ReadOnlySpan<byte> row) => _query.Estimate(row);
@@ -560,14 +519,7 @@ public partial class Hnsw
 
         public static bool Exceeds(double bound, double threshold, double margin) => bound > threshold + margin;
 
-        public void Dispose()
-        {
-            _query.Dispose();
-            _setWords.Dispose();
-            if (_marks != null)
-                _marksScope.Dispose();
-            _marks = null;
-        }
+        public void Dispose() => _query.Dispose();
     }
 
     public partial class SearchState

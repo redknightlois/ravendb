@@ -170,8 +170,8 @@ public class HnswPrescreenSearch(ITestOutputHelper output) : StorageTest(output)
         Assert.True(screen.Rejects(row, bound - 2 * screen.Margin));
     }
 
-    // The screen remembers every rejected id of the snapshot across word boundaries, counts each once, and ignores ids outside the snapshot. The next
-    // traversal starts with none, over a snapshot of any size.
+    // The screen remembers every rejected id of the snapshot, counts each once, and ignores ids outside the snapshot. The next traversal starts with none,
+    // over a snapshot of any size.
     [RavenFact(RavenTestCategory.Voron | RavenTestCategory.Vector)]
     public void TheScreenRemembersEachRejectedIdOfTheSnapshot()
     {
@@ -202,6 +202,20 @@ public class HnswPrescreenSearch(ITestOutputHelper output) : StorageTest(output)
             Assert.True(screen.IsMarked(next));
             Assert.Equal(1, screen.Rejected);
         }
+    }
+
+    [RavenFact(RavenTestCategory.Voron | RavenTestCategory.Vector)]
+    public void TheMarksOfAQueryDoNotGrowWithTheSnapshot()
+    {
+        var parameters = Hnsw.CodeParameters.Draw(new double[Dimensions], new Random(7));
+        var tensor = Tensor(Gaussians(1, 11)[0]);
+        using var screen = new Hnsw.CodeScreen(parameters, Allocator).Begin(tensor, Hnsw.CodeScreen.DefaultCap(16), long.MaxValue - 1);
+
+        Assert.True(screen.Mark(1));
+        Assert.False(screen.Mark(1));
+        Assert.True(screen.IsMarked(1));
+        Assert.True(screen.Mark(long.MaxValue - 1));
+        Assert.True(screen.IsMarked(long.MaxValue - 1));
     }
 
     // A stored parameters value of another size, including one shorter than its header, fails the search that decodes it, with and without the cache.
