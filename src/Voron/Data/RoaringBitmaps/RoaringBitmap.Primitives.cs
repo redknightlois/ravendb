@@ -34,8 +34,8 @@ public unsafe partial struct RoaringBitmap
                 acc = AdvSimd.Add(acc, AdvSimd.Add(lower, upper));
             }
 
-            // 65,536 bits max fit in 16 bits, so the ushort accumulator can't overflow.
-            return Vector128.Sum(acc);
+            // Each ushort lane holds at most 8192, but a full container totals 65536, so the lanes widen before the sum.
+            return (int)Vector128.Sum(AdvSimd.AddPairwiseWidening(acc));
         }
 
         // Scalar fallback: 4-way unrolled for ILP via independent accumulator chains.

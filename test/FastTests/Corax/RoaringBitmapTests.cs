@@ -1811,4 +1811,31 @@ public unsafe class RoaringBitmapTests : NoDisposalNeeded
         Assert.Equal(first, buffer[..kept]);
         emitted.Dispose();
     }
+
+    [RavenFact(RavenTestCategory.Corax | RavenTestCategory.Voron)]
+    public void OrWith_ComplementaryBitmapContainersThatFillTheContainer_KeepEveryValue()
+    {
+        using var ctx = new ByteStringContext(SharedMultipleUseFlag.None);
+        var evens = new long[ContainerSize / 2];
+        var odds = new long[ContainerSize / 2];
+        for (int i = 0; i < evens.Length; i++)
+        {
+            evens[i] = 2L * i;
+            odds[i] = 2L * i + 1;
+        }
+
+        RoaringBitmap left = new(ctx);
+        RoaringBitmap right = new(ctx);
+        left.AddRange(evens);
+        right.AddRange(odds);
+
+        left.OrWith(ref right);
+        left.PrepareForReading();
+
+        Assert.Equal(ContainerSize, left.ComputeCount());
+        Assert.True(left.Contains(12345));
+
+        left.Dispose();
+        right.Dispose();
+    }
 }
