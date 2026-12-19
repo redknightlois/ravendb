@@ -418,7 +418,7 @@ namespace FastTests.Voron.Trees
                     Assert.Equal(0, max[i].EndBits);
                 }
 
-                Assert.Equal(4, max[3].Max);
+                Assert.Equal(3, max[3].Max);
                 Assert.Equal(1, max[3].StartBits);
                 Assert.Equal(1, max[3].EndBits);
 
@@ -438,10 +438,12 @@ namespace FastTests.Voron.Trees
 
                 max = Env.FreeSpaceHandling.GetMaxConsecutiveRangePerSection(tx.LowLevelTransaction);
 
-                for (var i = 0; i < totalSections + 1; i++)
+                for (var i = 0; i < totalSections; i++)
                 {
-                    Assert.Equal(2, max[i].Max);
+                    Assert.Equal(1, max[i].Max);
                 }
+
+                Assert.Equal(2, max[4].Max);
             }
 
             using (var tx = Env.WriteTransaction())
@@ -454,8 +456,8 @@ namespace FastTests.Voron.Trees
 
                 var max = Env.FreeSpaceHandling.GetMaxConsecutiveRangePerSection(tx.LowLevelTransaction);
 
-                Assert.Equal(2, max[1].Max);
-                Assert.Equal(2, max[3].Max);
+                Assert.Equal(1, max[1].Max);
+                Assert.Equal(1, max[3].Max);
                 Assert.Equal(2, max[4].Max);
             }
 
@@ -545,6 +547,28 @@ namespace FastTests.Voron.Trees
                 TryAllocateFromFreeSpace(1);
                 TryAllocateFromFreeSpace(16);
                 TryAllocateFromFreeSpace(256);
+            }
+        }
+
+        [RavenTheory(RavenTestCategory.Voron)]
+        [InlineData(1)]
+        [InlineData(3)]
+        public void FreeRunOfASectionIsReusedForItsOwnSizeAfterALargerRequestCouldNotUseIt(int runLength)
+        {
+            const long firstFreePage = 100;
+
+            using (var tx = Env.WriteTransaction())
+            {
+                for (var i = 0; i < runLength; i++)
+                    Env.FreeSpaceHandling.FreePage(tx.LowLevelTransaction, firstFreePage + i);
+
+                tx.Commit();
+            }
+
+            using (var tx = Env.WriteTransaction())
+            {
+                Assert.Null(Env.FreeSpaceHandling.TryAllocateFromFreeSpace(tx.LowLevelTransaction, runLength + 1));
+                Assert.Equal(firstFreePage, Env.FreeSpaceHandling.TryAllocateFromFreeSpace(tx.LowLevelTransaction, runLength));
             }
         }
     }

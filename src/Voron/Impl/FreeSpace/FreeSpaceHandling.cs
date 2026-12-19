@@ -26,6 +26,7 @@ namespace Voron.Impl.FreeSpace
         [StructLayout(LayoutKind.Sequential, Size = 8)]
         public struct SectionMetadata()
         {
+            // upper bound on the longest run of free pages in the section
             public ushort Max = NumberOfPagesInSection;
             public ushort StartBits = NumberOfPagesInSection;
             public ushort EndBits = NumberOfPagesInSection;
@@ -211,7 +212,7 @@ namespace Voron.Impl.FreeSpace
                 long currentSectionId = it.CurrentKey;
                 long? page;
 
-                if (_maxConsecutiveRangePerSection.TryGetValue(currentSectionId, out var known) && known.Max <= num)
+                if (_maxConsecutiveRangePerSection.TryGetValue(currentSectionId, out var known) && known.Max < num)
                 {
                     if (_maxConsecutiveRangePerSection.TryGetValue(currentSectionId + 1, out var knownNext))
                     {
@@ -238,11 +239,7 @@ namespace Voron.Impl.FreeSpace
                 if (exists == false)
                     metadata = new SectionMetadata();
 
-                if (num < metadata.Max)
-                {
-                    // here we _know_ it can't fit anything larger, so we mark it for the next time
-                    metadata.Max = (ushort)Math.Min(num, current.SetCount);
-                }
+                metadata.Max = (ushort)Math.Min(num - 1, current.SetCount);
 
                 // could not find a continuous so trying to merge two consecutive sections
                 if (TryFindSmallValueMergingTwoSections(freeSpaceTree, currentSectionId, num, current, out page))
