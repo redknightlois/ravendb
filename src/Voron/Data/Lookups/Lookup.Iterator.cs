@@ -244,7 +244,7 @@ namespace Voron.Data.Lookups
                 }
 
                 // need to check if we have parent page with prior values
-                for (int i = _cursor._pos - 2; i >= 0; i--)
+                for (int i = _cursor._pos - 1; i >= 0; i--)
                 {
                     if (_cursor._stk[i].LastSearchPosition > 0)
                         return true;
@@ -447,12 +447,12 @@ namespace Voron.Data.Lookups
             private bool HasPreviousValue()
             {
                 ref var state = ref _cursor._stk[_cursor._pos];
-                if (state.LastSearchPosition + 1< state.Header->NumberOfEntries)
+                if (state.LastSearchPosition + 2 < state.Header->NumberOfEntries)
                 {
                     return true;
                 }
 
-                for (int i = _cursor._pos - 2; i >= 0; i--)
+                for (int i = _cursor._pos - 1; i >= 0; i--)
                 {
                     ref var cur = ref _cursor._stk[i];
                     if (cur.LastSearchPosition + 1 < cur.Header->NumberOfEntries)
