@@ -266,5 +266,41 @@ namespace SlowTests.Voron.PalTest
 
             handle.Dispose();
         }
+
+        [RavenMultiplatformFact(RavenTestCategory.Pal, RavenPlatform.Linux)]
+        public unsafe void TemporaryFilesAreCreatedAndGrownWithoutSyncingTheirDirectory()
+        {
+            Assert.SkipWhen(Environment.IsPrivilegedProcess, "a privileged process reads every directory");
+
+            // Syncing a directory opens it for reading, so in a directory the process can write but not read, only a file that skips the sync is created.
+            var dir = NewDataPath(forceCreateDir: true);
+            File.SetUnixFileMode(dir, UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            try
+            {
+                var ret = Pal.rvn_init_pager(Path.Combine(dir, "temp.buffers"), 64 * 1024, Pal.OpenFileFlags.Temporary, null,
+                    out var pager, out _, out _, out _, out var errno);
+                Assert.Equal(PalFlags.FailCodes.Success, ret);
+                ret = Pal.rvn_increase_pager_size(pager, 256 * 1024, out var grown, out _, out _, out _, out errno);
+                Assert.Equal(PalFlags.FailCodes.Success, ret);
+                Pal.rvn_close_pager(grown, out errno);
+                Pal.rvn_close_pager(pager, out errno);
+
+                ret = Pal.rvn_open_journal_for_writes(Path.Combine(dir, "memory.journal"), PalFlags.JournalMode.PureMemory, 2 * 4096L,
+                    PalFlags.DurabilityMode.DurabililtySupported, out var journal, out _, out errno);
+                Assert.Equal(PalFlags.FailCodes.Success, ret);
+                Assert.Equal(PalFlags.FailCodes.Success, Pal.rvn_truncate_journal(journal, 4096L, out errno));
+                journal.Dispose();
+
+                Assert.NotEqual(PalFlags.FailCodes.Success, Pal.rvn_init_pager(Path.Combine(dir, "durable.voron"), 64 * 1024, Pal.OpenFileFlags.None, null,
+                    out _, out _, out _, out _, out errno));
+                Assert.NotEqual(PalFlags.FailCodes.Success, Pal.rvn_open_journal_for_writes(Path.Combine(dir, "durable.journal"), PalFlags.JournalMode.Safe, 2 * 4096L,
+                    PalFlags.DurabilityMode.DurabililtySupported, out var durable, out _, out errno));
+                durable.Dispose();
+            }
+            finally
+            {
+                File.SetUnixFileMode(dir, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            }
+        }
     }
 }

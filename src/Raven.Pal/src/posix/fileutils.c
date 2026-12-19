@@ -261,7 +261,7 @@ error_cleanup:
 }
 
 PRIVATE int32_t
-_resize_file(const char *file_name, int32_t fd, int64_t size, int32_t *detailed_error_code)
+_resize_file(const char *file_name, int32_t fd, int64_t size, bool durable, int32_t *detailed_error_code)
 {
     assert(size % 4096 == 0);
 
@@ -291,7 +291,7 @@ _resize_file(const char *file_name, int32_t fd, int64_t size, int32_t *detailed_
             goto error_cleanup;
         }
     }
-    return _sync_directory_for(file_name, detailed_error_code);
+    return durable ? _sync_directory_for(file_name, detailed_error_code) : SUCCESS;
 
 error_cleanup:
     *detailed_error_code = errno;

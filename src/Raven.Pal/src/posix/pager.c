@@ -137,7 +137,8 @@ int32_t _open_pager_file(int fd,
             goto Error;
         }
          
-        if (_sync_directory_allowed(fd) == SYNC_DIR_ALLOWED)
+        // a temporary file is never reopened after a crash, so its directory entry needs no durability
+        if (!(global_state->open_flags & OPEN_FILE_TEMPORARY) && _sync_directory_allowed(fd) == SYNC_DIR_ALLOWED)
         {
             rc = _sync_directory_for(global_state->file_path, detailed_error_code);
             if (rc != SUCCESS)

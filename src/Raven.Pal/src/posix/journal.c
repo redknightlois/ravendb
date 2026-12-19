@@ -87,7 +87,7 @@ rvn_open_journal_for_writes(const char *file_name, int32_t transaction_mode, int
 
     if (fs.st_size < initial_file_size)
     {
-        rc = _resize_file(file_name, jfh->fd, initial_file_size, detailed_error_code);
+        rc = _resize_file(file_name, jfh->fd, initial_file_size, !jfh->delete_on_close, detailed_error_code);
         if (rc != SUCCESS)
             goto error_clean_With_error;
 
@@ -225,13 +225,13 @@ rvn_truncate_journal(void *handle, int64_t size, int32_t *detailed_error_code)
     int32_t rc;
     struct journal_handle *jfh = (struct journal_handle *)handle;
 
-    if (_flush_file(jfh->fd) == -1)
+    if (!jfh->delete_on_close && _flush_file(jfh->fd) == -1)
     {
         rc = FAIL_SYNC_FILE;
         goto error_cleanup;
     }
 
-    return _resize_file(jfh->path, jfh->fd, size, detailed_error_code);
+    return _resize_file(jfh->path, jfh->fd, size, !jfh->delete_on_close, detailed_error_code);
 
 error_cleanup:
     *detailed_error_code = errno;
