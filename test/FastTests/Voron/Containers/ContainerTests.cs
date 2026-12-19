@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
+using Sparrow;
 using Tests.Infrastructure;
 using Voron.Data.Containers;
 using Voron.Global;
@@ -176,6 +177,32 @@ namespace FastTests.Voron.Containers
                 }
 
             }
+        }
+
+        [RavenFact(RavenTestCategory.Voron)]
+        public void GetAllSortedByPageReturnsTheOverflowItemForEveryRepeatOfItsId()
+        {
+            using var wtx = Env.WriteTransaction();
+            var llt = wtx.LowLevelTransaction;
+            var containerId = Container.Create(llt);
+
+            var small = Encoding.UTF8.GetBytes("Stav");
+            var smallId = (long)Container.Allocate(llt, containerId, small.Length, out var smallSpace);
+            small.CopyTo(smallSpace);
+
+            var large = new byte[10_000];
+            for (int i = 0; i < large.Length; i++)
+                large[i] = (byte)(i * 31 + 7);
+            var largeId = (long)Container.Allocate(llt, containerId, large.Length, out var largeSpace);
+            large.CopyTo(largeSpace);
+
+            var ids = new[] { largeId, smallId, largeId };
+            var spans = new UnmanagedSpan[ids.Length];
+            Container.GetAllSortedByPage(llt, ids, spans, llt.PageLocator);
+
+            Assert.Equal(large, spans[0].ToSpan().ToArray());
+            Assert.Equal(small, spans[1].ToSpan().ToArray());
+            Assert.Equal(large, spans[2].ToSpan().ToArray());
         }
     }
 }

@@ -1531,13 +1531,14 @@ namespace Voron.Data.Containers
 
                     currentPageNum = pageNum;
 
-                    if (page.IsOverflow)
-                    {
-                        spans[target] = new(page.DataPointer, page.OverflowSize);
-                        continue;
-                    }
+                    if (page.IsOverflow == false)
+                        container = new Container(page);
+                }
 
-                    container = new Container(page);
+                if (page.IsOverflow)
+                {
+                    spans[target] = new(page.DataPointer, page.OverflowSize);
+                    continue;
                 }
 
                 var metadata = container.MetadataFor(OffsetToIndex(offset));
