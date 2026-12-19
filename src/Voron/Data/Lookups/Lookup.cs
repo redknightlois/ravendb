@@ -765,6 +765,7 @@ public sealed unsafe partial class Lookup<TLookupKey> : IPrepareForCommit
         destinationState.Header->CollapsedLevels = Math.Max(destinationState.Header->CollapsedLevels, sourceState.Header->CollapsedLevels);
         // We update the entries offsets on the source page, now that we have moved the entries.
         parent.LastSearchPosition++;
+        DecrementPageNumbers(ref sourceState);
         FreePageFor(ref destinationState, ref sourceState, ref parent);
         return true;
 
@@ -877,6 +878,7 @@ public sealed unsafe partial class Lookup<TLookupKey> : IPrepareForCommit
         var sibling = GetValue(ref parent, position);
         var sourceState = new CursorState { Page = _llt.GetPage(sibling) };
         Debug.Assert(sourceState.Header->IsBranch ^ sourceState.Header->IsLeaf, "sourceState.Header->IsBranch ^ sourceState.Header->IsLeaf");
+        DecrementPageNumbers(ref destinationState);
         if (parent.LastSearchPosition > 0)
         {
             FreePageFor(ref sourceState, ref destinationState, ref parent);
@@ -898,7 +900,6 @@ public sealed unsafe partial class Lookup<TLookupKey> : IPrepareForCommit
 
     private void FreePageFor(ref CursorState stateToKeep, ref CursorState stateToDelete, ref CursorState parent)
     {
-        DecrementPageNumbers(ref stateToDelete);
         Debug.Assert(parent.Header->NumberOfEntries >= 2, "parent.Header->NumberOfEntries >= 2");
         if (parent.Header->NumberOfEntries == 2)
         {
