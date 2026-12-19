@@ -976,8 +976,12 @@ public unsafe partial struct RoaringBitmap(ByteStringContext ctx) : IDisposable
         int unique = 1;
         for (int d = 1; d < count; d++)
         {
-            if (buffer[d] == buffer[d - 1]) 
+            if (buffer[d] == buffer[d - 1])
+            {
+                // The sort is unstable, so a run of equal ids keeps its smallest input index, the id's first occurrence.
+                indices[unique - 1] = Math.Min(indices[unique - 1], indices[d]);
                 continue;
+            }
             
             buffer[unique] = buffer[d];
             indices[unique] = indices[d];

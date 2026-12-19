@@ -1796,4 +1796,19 @@ public unsafe class RoaringBitmapTests : NoDisposalNeeded
     }
 
     #endregion
+
+    [RavenFact(RavenTestCategory.Corax | RavenTestCategory.Voron)]
+    public void DedupAddNew_KeepsEachRepeatedIdAtItsFirstPosition()
+    {
+        using var ctx = new ByteStringContext(SharedMultipleUseFlag.None);
+        var first = Enumerable.Range(1, 32).Select(i => 2L * i).ToArray();
+        var buffer = first.Concat(first).ToArray();
+        RoaringBitmap emitted = new(ctx);
+
+        int kept = emitted.DedupAddNew(buffer, buffer.Length);
+
+        Assert.Equal(first.Length, kept);
+        Assert.Equal(first, buffer[..kept]);
+        emitted.Dispose();
+    }
 }
