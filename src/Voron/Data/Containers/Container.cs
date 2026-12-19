@@ -1138,7 +1138,7 @@ namespace Voron.Data.Containers
             txState.Additions.Add(pageNum);
         }
         
-        public static void RemoveFromAllPagesList(LowLevelTransaction llt, in Container rootContainer, long pageNum, long pageLevelMetadata)
+        public static void RemoveFromAllPagesList(LowLevelTransaction llt, in Container rootContainer, long pageNum)
         {
             var txState = llt.Transaction.GetContainerState(new ContainerId(rootContainer._page.PageNumber));
             
@@ -1147,8 +1147,12 @@ namespace Voron.Data.Containers
             txState.Additions.Remove(pageNum);
             txState.Removals.Add(pageNum);
 
-            if (txState.LastFreePageByPageLevelMetadata.TryGetValue(pageLevelMetadata, out var page) && page == pageNum)
-                txState.LastFreePageByPageLevelMetadata.Remove(pageLevelMetadata);
+            // a page is cached under the metadata it was searched for, which may differ from its own
+            foreach (var (pageLevelMetadata, page) in txState.LastFreePageByPageLevelMetadata)
+            {
+                if (page == pageNum)
+                    txState.LastFreePageByPageLevelMetadata.Remove(pageLevelMetadata);
+            }
         }
         
         private bool HasEnoughSpaceFor(int reqSize)
@@ -1238,8 +1242,7 @@ namespace Voron.Data.Containers
             {
                 var numberOfOverflowPages = Paging.GetNumberOfOverflowPages(page.OverflowSize);
                 rootContainer.Header.NumberOfOverflowPages -= numberOfOverflowPages;
-                long pageLevelMetadata = ((ContainerPageHeader*)page.Pointer)->PageLevelMetadata;
-                RemoveFromAllPagesList(llt, rootContainer, pageNum, pageLevelMetadata);
+                RemoveFromAllPagesList(llt, rootContainer, pageNum);
                 
                 for (var pageToRelease = pageNum; pageToRelease < pageNum + numberOfOverflowPages; ++pageToRelease)
                     llt.FreePage(pageToRelease);
@@ -1280,7 +1283,7 @@ namespace Voron.Data.Containers
                 }
 
                 RemoveFromFreeList(llt, rootContainer, page.PageNumber);
-                RemoveFromAllPagesList(llt, rootContainer, page.PageNumber, container.Header.PageLevelMetadata);
+                RemoveFromAllPagesList(llt, rootContainer, page.PageNumber);
                 
                 llt.FreePage(pageNum);
                 return;
