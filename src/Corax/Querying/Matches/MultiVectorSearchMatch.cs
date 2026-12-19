@@ -204,10 +204,8 @@ public struct MultiVectorSearchMatch : IPostFilterMatch
         _matches.Truncate(uniqueCount);
         _distances.Truncate(uniqueCount);
 
-        // Score order requested: re-sort into distance order (nearest-first) so Fill hands back best matches first.
-        // distances is the sort key; matches is permuted to follow.
         if (_sortByScore)
-            _distances.Results.Sort(_matches.Results);
+            VectorSearchMatch.SortByScore(_indexSearcher, ref _firstRetriever, _matches.Results, _distances.Results);
         
         if (_hasFilterResults && _ownsFilterResults)
             _filterResults.Dispose();
