@@ -459,11 +459,11 @@ public sealed unsafe partial class Lookup<TLookupKey> : IPrepareForCommit
     }
 
     /// <summary>
-    /// When a contiguous run of fully-enclosed sibling subtrees is no larger than this, we estimate each one
-    /// individually instead of sampling a single representative and multiplying by the sibling count. This caps
-    /// the "one sample stands in for all" error for the small groups that show up along the two edge paths.
+    /// A run of fully-enclosed sibling subtrees is estimated from up to this many evenly spaced children, scaled to the
+    /// run, so one atypical sibling (such as a subtree collapsed to a leaf) moves the run's estimate by its own share
+    /// only. A run no longer than this is estimated child by child.
     /// </summary>
-    private const int ExactChildSampleThreshold = 8;
+    private const int SampledChildrenPerRun = 8;
 
     /// <summary>
     /// Sub-linear estimate of how many entries have a key in <c>[low, high]</c> (both bounds inclusive). Where
@@ -475,9 +475,8 @@ public sealed unsafe partial class Lookup<TLookupKey> : IPrepareForCommit
     /// <item>the low edge — within child <c>a</c>, the right-siblings along the low path plus the exact leaf tail;</item>
     /// <item>the high edge — within child <c>b</c>, the left-siblings along the high path plus the exact leaf head.</item>
     /// </list>
-    /// Fully-enclosed sibling groups are estimated by sampling one representative subtree
-    /// (<see cref="EstimateSubtreeEntries"/>) times the sibling count; groups up to
-    /// <see cref="ExactChildSampleThreshold"/> are sampled per-child. Counting the band directly (rather than
+    /// Fully-enclosed sibling groups are estimated from up to <see cref="SampledChildrenPerRun"/> evenly spaced
+    /// subtrees (<see cref="EstimateSubtreeEntries"/>) scaled to the group size. Counting the band directly (rather than
     /// <c>rank(high) − rank(low)</c>) makes the error scale with the answer, not the tree size, so small ranges
     /// stay accurate. The leaf-fill assumption adds a systematic bias the caller's EWMA corrects. Cost is
     /// O(height²) page reads; an inverted range returns 0.
@@ -583,19 +582,12 @@ public sealed unsafe partial class Lookup<TLookupKey> : IPrepareForCommit
         if (n <= 0)
             return 0;
 
-        if (n <= ExactChildSampleThreshold) // small group, let's check in full
-        {
-            long sum = 0;
-            for (int i = from; i <= to; i++)
-            {
-                sum += EstimateSubtreeEntries(GetValue(ref branch, i));
-            }
+        int samples = Math.Min(n, SampledChildrenPerRun);
+        long sum = 0;
+        for (int i = 0; i < samples; i++)
+            sum += EstimateSubtreeEntries(GetValue(ref branch, from + (2 * i + 1) * n / (2 * samples)));
 
-            return sum;
-        }
-
-        long sample = EstimateSubtreeEntries(GetValue(ref branch, from + n / 2));
-        return sample * n;
+        return sum * n / samples;
     }
 
     private long EstimateSubtreeEntries(long pageNumber)
