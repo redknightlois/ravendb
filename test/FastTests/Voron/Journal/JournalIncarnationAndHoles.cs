@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Threading.Tasks;
 using Raven.Server.Utils;
 using Sparrow.Platform;
 using Tests.Infrastructure;
@@ -195,6 +196,56 @@ public class JournalIncarnationAndHoles(ITestOutputHelper output) : RavenTestBas
         }
 
         Assert.True(File.Exists(journalFile), "a journal that failed the recovery holds acknowledged transactions and must be kept");
+    }
+
+    [RavenTheory(RavenTestCategory.Voron)]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EntryWhoseSizeCannotBeATransactionIsInvalidEvenWhenAlreadySynced(bool encrypted)
+    {
+        var path = NewDataPath();
+        IOExtensions.DeleteDirectory(path);
+
+        string journalFile;
+        Guid journalId;
+        using (var options = CreateOptions(path, recoveryErrors: [], encrypted))
+        using (var env = new StorageEnvironment(options))
+        {
+            for (int i = 1; i <= 4; i++)
+            {
+                if (i == 4)
+                {
+                    env.FlushLogToDataFile();
+                    Assert.True(env.SyncDataFileImmediately());
+                }
+
+                using var tx = env.WriteTransaction();
+                tx.CreateTree("t").Add("k" + i, "v");
+                tx.Commit();
+            }
+
+            journalFile = Path.Combine(path, "Journals", StorageEnvironmentOptions.JournalName(env.CurrentStateRecord.Journal.Number));
+            journalId = env.HeaderAccessor.JournalId;
+        }
+
+        var bytes = File.ReadAllBytes(journalFile);
+        var own = ReadEntries(bytes, journalId).Entries.Where(e => e.JournalId == journalId).ToList();
+        SetSize(bytes, own[^3], -TransactionHeader.SizeOf); // k2, synced; its size is outside the hash and the MAC
+        File.WriteAllBytes(journalFile, bytes);
+
+        using (var options = CreateOptions(path, recoveryErrors: [], encrypted))
+        {
+            var integrityErrors = 0;
+            options.IgnoreDataIntegrityErrorsOfAlreadySyncedTransactions = true;
+            options.OnIntegrityErrorOfAlreadySyncedData += (_, _) => integrityErrors++;
+
+            var open = Task.Run(() =>
+            {
+                using var env = new StorageEnvironment(options);
+                AssertKeys(env, present: ["k1", "k2", "k3", "k4"], missing: []);
+            });
+            Assert.True(open.Wait(TimeSpan.FromMinutes(1)), $"recovery did not end, {integrityErrors} integrity errors reported");
+        }
     }
 
     [RavenFact(RavenTestCategory.Voron)]
@@ -451,6 +502,18 @@ public class JournalIncarnationAndHoles(ITestOutputHelper output) : RavenTestBas
     {
         fixed (byte* p = bytes)
             ((TransactionHeader*)(p + entry.Offset))->DurableTxIdDeltaAtSubmit = delta;
+    }
+
+    private static unsafe void SetSize(byte[] bytes, Entry entry, long size)
+    {
+        fixed (byte* p = bytes)
+        {
+            var header = (TransactionHeader*)(p + entry.Offset);
+            if (header->CompressedSize != -1)
+                header->CompressedSize = size;
+            else
+                header->UncompressedSize = size;
+        }
     }
 
     private sealed record Entry(long Offset, long SizeIn4Kb, Guid JournalId, long TxId);

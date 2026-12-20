@@ -526,11 +526,20 @@ namespace Voron.Impl.Journal
                 return false; // a *valid* journal header record can only be at the beginning of the journal file
             }
 
-            long actualTransactionSize = sizeof(TransactionHeader) + 
-                              (current->CompressedSize != -1 ? current->CompressedSize : current->UncompressedSize);
-          
-            if (_readAt4Kb * (4*Constants.Size.Kilobyte) + actualTransactionSize > _journalPagerState.TotalAllocatedSize)
+            // the size is outside the hash and the MAC, so it is bounded before anything maps, hashes, decrypts or skips by it
+            var size = current->CompressedSize != -1 ? current->CompressedSize : current->UncompressedSize;
+            if (size < 0 || size > (_journalPagerNumberOfAllocated4Kb - _readAt4Kb) * (4 * Constants.Size.Kilobyte) - sizeof(TransactionHeader))
+            {
+                if (ShouldReportIntegrityErrorOf(current, options))
+                {
+                    RequireHeaderUpdate = true;
+                    options.InvokeRecoveryError(this, $"Transaction {current->TransactionId} has size {size}, which does not fit in the journal from position {_readAt4Kb * 4 * Constants.Size.Kilobyte}", null);
+                }
+
                 return false;
+            }
+
+            long actualTransactionSize = sizeof(TransactionHeader) + size;
 
             // Note that journals are measured in units of 4KB while Voron pages are 8KB.
             // So we may read "half a page", that is fine, since the OS is always 4KB pages
@@ -567,8 +576,7 @@ namespace Voron.Impl.Journal
                 return false;
 
             // We use temp buffers to hold the transaction before decrypting, and release the buffers afterwards.
-            var pagesSize = current->CompressedSize != -1 ? current->CompressedSize : current->UncompressedSize;
-            var sizeIn4Kbs = (4 * Constants.Size.Kilobyte) * GetNumberOf4KbFor(sizeof(TransactionHeader) + pagesSize);
+            var sizeIn4Kbs = (4 * Constants.Size.Kilobyte) * GetNumberOf4KbFor(sizeof(TransactionHeader) + size);
 
             var ptr = PlatformSpecific.NativeMemory.Allocate4KbAlignedMemory(sizeIn4Kbs, out var thread);
             var buffer = new Pager.EncryptionBuffer(options.Encryption.EncryptionBuffersPool, thread, ptr, sizeIn4Kbs);
@@ -1054,32 +1062,6 @@ namespace Voron.Impl.Journal
             byte* dataPtr = (byte*)current + sizeof(TransactionHeader);
 
             var size = current->CompressedSize != -1 ? current->CompressedSize : current->UncompressedSize;
-            if (size < 0)
-            {
-                if (ShouldReportIntegrityErrorOf(current, options))
-                {
-                    RequireHeaderUpdate = true;
-                    // negative size is not supported
-                    options.InvokeRecoveryError(this, $"Compresses size {current->CompressedSize} is negative", null);
-                }
-
-                return false;
-            }
-
-            if (size > (_journalPagerNumberOfAllocated4Kb - _readAt4Kb) * 4 * Constants.Size.Kilobyte)
-            {
-                if (ShouldReportIntegrityErrorOf(current, options))
-                {
-                    // we can't read past the end of the journal
-                    RequireHeaderUpdate = true;
-                    var compressLabel = (current->CompressedSize != -1) ? "Compressed" : "Uncompressed";
-                    options.InvokeRecoveryError(this,
-                        $"Size {size} ({compressLabel}) is too big for the journal size {_journalPagerNumberOfAllocated4Kb * 4 * Constants.Size.Kilobyte}", null);
-                }
-
-                return false;
-            }
-
             ulong hash = Hashing.XXHash64.Calculate(dataPtr, (ulong)size, (ulong)current->TransactionId);
 
             if ((hash ^ current->Hash) == TransactionHeader.IncarnationTag(Incarnation))
