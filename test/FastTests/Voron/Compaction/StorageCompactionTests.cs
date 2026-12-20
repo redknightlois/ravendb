@@ -146,6 +146,47 @@ namespace FastTests.Voron.Compaction
         }
 
         [RavenFact(RavenTestCategory.Voron)]
+        public unsafe void ShouldPreserveFixedSizeTreesNestedInTreesWithOtherKindsOfValues()
+        {
+            const long count = 5000;
+
+            using (var env = new StorageEnvironment(StorageEnvironmentOptions.ForPathForTests(DataDir)))
+            using (var tx = env.WriteTransaction())
+            {
+                var tree = tx.CreateTree("parent");
+                var fst = tree.FixedTreeFor("numbers", sizeof(long));
+                for (long i = 0; i < count; i++)
+                    fst.Add(i, BitConverter.GetBytes(i * 7));
+                tree.MultiAdd("multi", "a");
+                tree.MultiAdd("multi", "b");
+                tx.Commit();
+            }
+
+            var compactedData = Path.Combine(DataDir, "Compacted");
+            StorageCompaction.Execute(StorageEnvironmentOptions.ForPathForTests(DataDir),
+                (StorageEnvironmentOptions.DirectoryStorageEnvironmentOptions)StorageEnvironmentOptions.ForPathForTests(compactedData));
+
+            using (var compacted = new StorageEnvironment(StorageEnvironmentOptions.ForPathForTests(compactedData)))
+            using (var tx = compacted.ReadTransaction())
+            {
+                var tree = tx.ReadTree("parent");
+                var fst = tree.FixedTreeFor("numbers", sizeof(long));
+                Assert.Equal(count, fst.NumberOfEntries);
+                for (long i = 0; i < count; i++)
+                {
+                    using (fst.Read(i, out var value))
+                    {
+                        Assert.True(value.HasValue);
+                        Assert.Equal(i * 7, *(long*)value.Content.Ptr);
+                    }
+                }
+
+                using (Slice.From(tx.Allocator, "multi", out var multi))
+                    Assert.Equal(2, tree.MultiCount(multi));
+            }
+        }
+
+        [RavenFact(RavenTestCategory.Voron)]
         public void CannotCompactStorageIfIncrementalBackupEnabled()
         {
             var envOptions = StorageEnvironmentOptions.ForPathForTests(DataDir);

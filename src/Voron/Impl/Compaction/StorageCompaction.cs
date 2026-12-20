@@ -357,7 +357,7 @@ namespace Voron.Impl.Compaction
                                     transactionSize += stream.Length;
                                 }
                             }
-                            else if (existingHeader.Flags == TreeFlags.FixedSizeTrees)
+                            else if ((existingHeader.Flags & TreeFlags.FixedSizeTrees) == TreeFlags.FixedSizeTrees)
                             {
                                 var reader = existingTree.GetValueReaderFromHeader(existingTreeIterator.Current);
 
