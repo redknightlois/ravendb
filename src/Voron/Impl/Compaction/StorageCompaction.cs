@@ -225,6 +225,16 @@ namespace Voron.Impl.Compaction
             return copiedTrees;
         }
 
+        // the format marks no node as a nested tree, so a value crafted to repeat the large header of a live tree is taken for that tree
+        private static bool IsRootOfFixedSizeTree(LowLevelTransaction llt, FixedSizeTreeHeader.Large* header)
+        {
+            if (header->RootPageNumber < 0 || header->RootPageNumber >= llt.GetNextPageNumber())
+                return false;
+
+            var page = (FixedSizeTreePageHeader*)llt.GetPage(header->RootPageNumber).Pointer;
+            return page->PageNumber == header->RootPageNumber && (page->Flags & PageFlags.FixedSizeTreePage) == PageFlags.FixedSizeTreePage && page->ValueSize == header->ValueSize;
+        }
+
         private static void CopyFixedSizeTree(FixedSizeTree fst, Func<Transaction, FixedSizeTree> createDestinationTree, StorageEnvironment compactedEnv, TransactionPersistentContext context, Action<long> onEntriesCopiedProgress, Action onAllEntriesCopied, CancellationToken token)
         {
             using (var it = fst.Iterate())
@@ -295,10 +305,10 @@ namespace Voron.Impl.Compaction
                 token.ThrowIfCancellationRequested();
                 using (var txw = compactedEnv.WriteTransaction(context))
                 {
+                    var flags = existingHeader.Flags & TreeFlags.FixedSizeTrees;
                     if (existingTree.IsLeafCompressionSupported)
-                        txw.CreateTree(treeName, flags: TreeFlags.LeafsCompressed);
-                    else
-                        txw.CreateTree(treeName);
+                        flags |= TreeFlags.LeafsCompressed;
+                    txw.CreateTree(treeName, flags: flags);
 
                     txw.Commit();
                 }
@@ -369,11 +379,12 @@ namespace Voron.Impl.Compaction
                             {
                                 var reader = existingTree.GetValueReaderFromHeader(existingTreeIterator.Current);
 
-                                if (reader.Length >= sizeof(FixedSizeTreeHeader.Embedded))
+                                // an embedded fixed size tree keeps its entries inline, so it is copied like any other value
+                                if (reader.Length == sizeof(FixedSizeTreeHeader.Large))
                                 {
-                                    var header = (FixedSizeTreeHeader.Embedded*)reader.Base;
+                                    var header = (FixedSizeTreeHeader.Large*)reader.Base;
 
-                                    if (header->RootObjectType == RootObjectType.FixedSizeTree || header->RootObjectType == RootObjectType.EmbeddedFixedSizeTree)
+                                    if (header->RootObjectType == RootObjectType.FixedSizeTree && IsRootOfFixedSizeTree(txr.LowLevelTransaction, header))
                                     {
                                         // CopyFixedSizeTree will open dedicated write transaction to copy fixed size tree
 

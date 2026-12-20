@@ -237,6 +237,37 @@ namespace FastTests.Voron.Compaction
         }
 
         [RavenFact(RavenTestCategory.Voron)]
+        public void ShouldPreserveValuesThatStartLikeFixedSizeTreeHeaders()
+        {
+            var embeddedLike = BitConverter.GetBytes(2L);
+            var largeLike = new byte[32];
+            largeLike[0] = 3;
+
+            using (var env = new StorageEnvironment(StorageEnvironmentOptions.ForPathForTests(DataDir)))
+            using (var tx = env.WriteTransaction())
+            {
+                var tree = tx.CreateTree("parent");
+                tree.FixedTreeFor("numbers", sizeof(long)).Add(1, BitConverter.GetBytes(7L));
+                tree.Add("embedded-like", embeddedLike);
+                tree.Add("large-like", largeLike);
+                tx.Commit();
+            }
+
+            var compactedData = Path.Combine(DataDir, "Compacted");
+            StorageCompaction.Execute(StorageEnvironmentOptions.ForPathForTests(DataDir),
+                (StorageEnvironmentOptions.DirectoryStorageEnvironmentOptions)StorageEnvironmentOptions.ForPathForTests(compactedData));
+
+            using (var compacted = new StorageEnvironment(StorageEnvironmentOptions.ForPathForTests(compactedData)))
+            using (var tx = compacted.ReadTransaction())
+            {
+                var tree = tx.ReadTree("parent");
+                Assert.Equal(embeddedLike, tree.Read("embedded-like")?.Reader.AsSpan().ToArray());
+                Assert.Equal(largeLike, tree.Read("large-like")?.Reader.AsSpan().ToArray());
+                Assert.Equal(1, tree.FixedTreeFor("numbers", sizeof(long)).NumberOfEntries);
+            }
+        }
+
+        [RavenFact(RavenTestCategory.Voron)]
         public void ShouldRefuseTreesHoldingLookups()
         {
             using (var env = new StorageEnvironment(StorageEnvironmentOptions.ForPathForTests(DataDir)))
