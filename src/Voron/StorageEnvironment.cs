@@ -1827,12 +1827,8 @@ namespace Voron
 
         public PersistentDictionary CreateEncodingDictionary(Page dictionaryPage)
         {
-            // Since when a dictionary is created it will never be removed or reclaimed, we can create a cache of dictionaries
-            // as soon as we are asked to retrieve them. 
+            // the page must hold a committed dictionary: those are never freed, so its page number names it for the life of the environment
             var dictionary = new PersistentDictionary(dictionaryPage);
-
-            // Since the construction of new dictionaries happen at the end of the commit phase, we can safely
-            // add the dictionary to the global shared cache as it is the current one. 
             DictionaryLocator.Set(dictionary.DictionaryId, dictionary);
 
             return dictionary;

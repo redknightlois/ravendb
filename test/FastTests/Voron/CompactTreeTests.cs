@@ -1,4 +1,8 @@
+using System;
+using System.Text;
+using Sparrow;
 using Tests.Infrastructure;
+using Voron.Data.CompactTrees;
 using Xunit;
 
 namespace FastTests.Voron
@@ -143,6 +147,58 @@ namespace FastTests.Voron
             {
                 var tree = rtx.CompactTreeFor( "test");
                 Assert.False(tree.TryGetValue("hi", out var r));
+            }
+        }
+
+        [RavenFact(RavenTestCategory.Voron)]
+        public void KeysEncodedWithADictionaryOnThePageOfARolledBackOneAreFoundAfterRestart()
+        {
+            RequireFileBasedPager();
+
+            long rolledBackPage;
+            using (var wtx = Env.WriteTransaction())
+            {
+                rolledBackPage = PersistentDictionary.CreateDefault(wtx.LowLevelTransaction);
+                wtx.CompactTreeFor("terms").Add("alpha", 1);
+            }
+
+            using (var wtx = Env.WriteTransaction())
+            {
+                Assert.True(PersistentDictionary.TryCreate(wtx.LowLevelTransaction, new Words(), out var trained));
+                Assert.Equal(rolledBackPage, trained.DictionaryId);
+
+                var tree = wtx.CompactTreeFor("terms");
+                for (int i = 0; i < 1000; i++)
+                    tree.Add("word-" + i, i);
+                wtx.Commit();
+            }
+
+            RestartDatabase();
+
+            using (var rtx = Env.ReadTransaction())
+            {
+                var tree = rtx.CompactTreeFor("terms");
+                for (int i = 0; i < 1000; i++)
+                {
+                    Assert.True(tree.TryGetValue("word-" + i, out var value));
+                    Assert.Equal(i, value);
+                }
+            }
+        }
+
+        private sealed class Words : IReadOnlySpanEnumerator
+        {
+            private int _index = -1;
+
+            public int Count => 1000;
+
+            public void Reset() => _index = -1;
+
+            public bool MoveNext(out ReadOnlySpan<byte> result)
+            {
+                _index++;
+                result = Encoding.UTF8.GetBytes("word-" + _index);
+                return _index < Count;
             }
         }
     }

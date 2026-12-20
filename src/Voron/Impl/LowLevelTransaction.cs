@@ -104,6 +104,8 @@ namespace Voron.Impl
         private readonly Stack<long> _pagesToFreeOnCommit;
         // END: Structures that are safe to pool.
 
+        private Dictionary<long, PersistentDictionary> _uncommittedDictionaries;
+
 
         public event Action<LowLevelTransaction> BeforeCommitFinalization;
 
@@ -1890,6 +1892,23 @@ namespace Voron.Impl
             var dictionaryLocator = _env.DictionaryLocator;
             if (dictionaryLocator.TryGet(dictionaryId, out var dictionary))
                 return dictionary;
+
+            return GetUncachedEncodingDictionary(dictionaryId);
+        }
+
+        // the environment caches only committed dictionaries, one created by this transaction is cached here until it commits
+        private PersistentDictionary GetUncachedEncodingDictionary(long dictionaryId)
+        {
+            if (_dirtyPages?.Contains(dictionaryId) == true)
+            {
+                _uncommittedDictionaries ??= new Dictionary<long, PersistentDictionary>();
+                if (_uncommittedDictionaries.TryGetValue(dictionaryId, out var dictionary) == false)
+                {
+                    dictionary = new PersistentDictionary(GetPage(dictionaryId));
+                    _uncommittedDictionaries[dictionaryId] = dictionary;
+                }
+                return dictionary;
+            }
 
             return _env.CreateEncodingDictionary(GetPage(dictionaryId));
         }
