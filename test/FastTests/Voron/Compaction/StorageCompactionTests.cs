@@ -9,6 +9,8 @@ using Sparrow.Server;
 using Sparrow.Threading;
 using Tests.Infrastructure;
 using Voron;
+using Voron.Data.BTrees;
+using Voron.Data.Lookups;
 using Voron.Data.Tables;
 using Voron.Impl.Compaction;
 using Xunit;
@@ -232,6 +234,38 @@ namespace FastTests.Voron.Compaction
                 using (Slice.From(tx.Allocator, "multi", out var multi))
                     Assert.Equal(2, tree.MultiCount(multi));
             }
+        }
+
+        [RavenFact(RavenTestCategory.Voron)]
+        public void ShouldRefuseTreesHoldingLookups()
+        {
+            using (var env = new StorageEnvironment(StorageEnvironmentOptions.ForPathForTests(DataDir)))
+            using (var tx = env.WriteTransaction())
+            {
+                var tree = tx.CreateTree("parent");
+                using (Slice.From(tx.Allocator, "numbers", out var name))
+                    tree.LookupFor<Int64LookupKey>(name).Add(1, 3);
+                tx.Commit();
+            }
+
+            Assert.Throws<InvalidOperationException>(() => StorageCompaction.Execute(StorageEnvironmentOptions.ForPathForTests(DataDir),
+                (StorageEnvironmentOptions.DirectoryStorageEnvironmentOptions)StorageEnvironmentOptions.ForPathForTests(Path.Combine(DataDir, "Compacted"))));
+        }
+
+        [RavenFact(RavenTestCategory.Voron)]
+        public void ShouldRefuseCompressedTreesHoldingFixedSizeTrees()
+        {
+            using (var env = new StorageEnvironment(StorageEnvironmentOptions.ForPathForTests(DataDir)))
+            using (var tx = env.WriteTransaction())
+            {
+                var fst = tx.CreateTree("parent", flags: TreeFlags.LeafsCompressed).FixedTreeFor("numbers", sizeof(long));
+                for (long i = 0; i < 2000; i++)
+                    fst.Add(i, BitConverter.GetBytes(i * 7));
+                tx.Commit();
+            }
+
+            Assert.Throws<InvalidOperationException>(() => StorageCompaction.Execute(StorageEnvironmentOptions.ForPathForTests(DataDir),
+                (StorageEnvironmentOptions.DirectoryStorageEnvironmentOptions)StorageEnvironmentOptions.ForPathForTests(Path.Combine(DataDir, "Compacted"))));
         }
 
         [RavenFact(RavenTestCategory.Voron)]

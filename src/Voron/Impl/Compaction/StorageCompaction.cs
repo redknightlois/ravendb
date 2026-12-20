@@ -276,6 +276,14 @@ namespace Voron.Impl.Compaction
             var existingTree = txr.ReadTree(treeName);
 
             ref readonly var existingHeader = ref existingTree.ReadHeader();
+            const TreeFlags copiedKinds = TreeFlags.MultiValue | TreeFlags.FixedSizeTrees | TreeFlags.MultiValueTrees | TreeFlags.LeafsCompressed | TreeFlags.Streams;
+            var uncopiedKinds = existingHeader.Flags & ~copiedKinds;
+            // a tree with compressed leaves has every value copied as bytes, which leaves a nested large tree or stream pointing at source pages
+            if ((existingHeader.Flags & TreeFlags.LeafsCompressed) == TreeFlags.LeafsCompressed)
+                uncopiedKinds |= existingHeader.Flags & (TreeFlags.FixedSizeTrees | TreeFlags.Streams);
+            if (uncopiedKinds != TreeFlags.None)
+                throw new InvalidOperationException($"Cannot compact tree '{treeName}' because it holds nested objects of kind {uncopiedKinds}, which compaction does not copy");
+
             long existingHeaderNumberOfEntries = existingHeader.NumberOfEntries;
             Report(copiedTrees, totalTreesCount, 0, existingHeaderNumberOfEntries, progressReport, $"Copying variable size tree '{treeName}'. Progress: 0/{existingHeaderNumberOfEntries} entries.", treeName);
 
