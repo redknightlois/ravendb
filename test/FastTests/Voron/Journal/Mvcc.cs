@@ -3,7 +3,9 @@ using System.IO;
 using Xunit;
 using Voron;
 using System.Linq;
+using System.Threading;
 using Voron.Global;
+using Voron.Impl;
 
 namespace FastTests.Voron.Journal
 {
@@ -63,6 +65,48 @@ namespace FastTests.Voron.Journal
                 {
                     Assert.Equal(1, readData[i]);
                 }
+            }
+        }
+
+        [RavenFact(RavenTestCategory.Voron)]
+        public void ShouldNotFlushTransactionsCommittedAfterTheFlushLookedForActiveTransactions()
+        {
+            var ones = Enumerable.Repeat((byte)1, 3000).ToArray();
+            var nines = Enumerable.Repeat((byte)9, 3000).ToArray();
+
+            using (var tx = Env.WriteTransaction())
+            {
+                tx.CreateTree("foo").Add("items/1", new MemoryStream(ones));
+                tx.Commit();
+            }
+
+            Env.FlushLogToDataFile();
+
+            Transaction txr = null;
+            Env.Journal.Applicator.ForTestingPurposesOnly().OnApplyLogsToDataFile_AfterScanningActiveTransactions += () =>
+            {
+                txr = Env.ReadTransaction();
+
+                var writer = new Thread(() =>
+                {
+                    using (var txw = Env.WriteTransaction())
+                    {
+                        txw.CreateTree("foo").Add("items/1", new MemoryStream(nines));
+                        txw.Commit();
+                    }
+                });
+                writer.Start();
+                writer.Join();
+            };
+
+            Env.FlushLogToDataFile();
+
+            using (txr)
+            {
+                var readResult = txr.ReadTree("foo").Read("items/1");
+                var bytes = readResult.Reader.ReadBytes(readResult.Reader.Length);
+
+                Assert.Equal(ones, bytes.Array.Skip(bytes.Offset).Take(bytes.Count).ToArray());
             }
         }
     }

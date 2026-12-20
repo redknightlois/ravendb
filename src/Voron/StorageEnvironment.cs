@@ -1971,9 +1971,6 @@ namespace Voron
 
         internal ApplyLogsToDataFileState TryGetLatestEnvironmentStateToFlush(long uptoTxIdExclusive)
         {
-            if (uptoTxIdExclusive == 0)
-                uptoTxIdExclusive = long.MaxValue;
-
             List<(long FreedInTransaction, List<(long Start, long Count)> Regions)> sparseRegions = null;
             var scratchBuffers = _cachedScratchBuffers;
             scratchBuffers.Clear();

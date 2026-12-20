@@ -40,7 +40,10 @@ namespace Voron.Util
             }
         }
 
-        public void ForceRecheckingOldestTransactionByFlusherThread()
+        /// <summary>
+        /// Returns the oldest id among the transactions registered during the scan, 0 when there are none.
+        /// </summary>
+        public long ForceRecheckingOldestTransactionByFlusherThread()
         {
             // RavenDB-13302
             // this is being run from the flusher, since we can afford to 
@@ -54,6 +57,8 @@ namespace Voron.Util
                 // this is optimistic, but doesn't matter, we'll be called again anyway
                 Interlocked.CompareExchange(ref _oldestTransaction, currentOldest, oldTx);
             }
+
+            return currentOldest;
         }
 
         public bool TryRemove(LowLevelTransaction tx)
