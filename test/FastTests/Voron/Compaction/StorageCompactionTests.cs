@@ -1,4 +1,5 @@
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -142,6 +143,53 @@ namespace FastTests.Voron.Compaction
                         tx.Commit();
                     }
                 }
+            }
+        }
+
+        [RavenTheory(RavenTestCategory.Voron)]
+        [InlineData(16)]
+        [InlineData(10_000)]
+        public unsafe void ShouldPreserveTablesIndexedOnlyByFixedSizeKeys(int valueSize)
+        {
+            long[] keys = [-3, -2, -1, 0, 1, 2, 3];
+
+            using var allocator = new ByteStringContext(SharedMultipleUseFlag.None);
+            Slice.From(allocator, "ByNumber", ByteStringType.Immutable, out var indexName);
+            var index = new TableSchema.FixedSizeKeyIndexDef { Name = indexName, StartIndex = 0, IsGlobal = false };
+            var schema = new TableSchema().DefineFixedSizeIndex(index);
+
+            using (var env = new StorageEnvironment(StorageEnvironmentOptions.ForPathForTests(DataDir)))
+            using (var tx = env.WriteTransaction())
+            {
+                schema.Create(tx, "test", 16);
+                var table = tx.OpenTable(schema, "test");
+                foreach (var key in keys)
+                {
+                    using (Slice.From(allocator, new string('x', valueSize), out var value))
+                        table.Insert(new TableValueBuilder { BinaryPrimitives.ReverseEndianness(key), value });
+                }
+                tx.Commit();
+            }
+
+            var compactedData = Path.Combine(DataDir, "Compacted");
+            var compactedOptions = (StorageEnvironmentOptions.DirectoryStorageEnvironmentOptions)StorageEnvironmentOptions.ForPathForTests(compactedData);
+            compactedOptions.MaxScratchBufferSize = 32 * 1024;
+            StorageCompaction.Execute(StorageEnvironmentOptions.ForPathForTests(DataDir), compactedOptions);
+
+            using (var compacted = new StorageEnvironment(StorageEnvironmentOptions.ForPathForTests(compactedData)))
+            using (var tx = compacted.ReadTransaction())
+            {
+                var table = tx.OpenTable(schema, "test");
+                var copied = new List<long>();
+                foreach (var reader in table.SeekForwardFrom(index, long.MinValue, 0))
+                {
+                    copied.Add(index.GetValue(reader));
+                    reader.Read(1, out var size);
+                    Assert.Equal(valueSize, size);
+                }
+
+                Assert.Equal(keys, copied);
+                Assert.Equal(keys.Length, table.NumberOfEntries);
             }
         }
 

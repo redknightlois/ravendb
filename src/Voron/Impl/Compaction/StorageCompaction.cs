@@ -471,7 +471,7 @@ namespace Voron.Impl.Compaction
             // 4MB allocations when running on 32-bits
             using var lastSliceAllocator = new ByteStringContext(SharedMultipleUseFlag.None);
             var lastSlice = Slices.BeforeAllKeys;
-            long lastFixedIndex = 0L;
+            long lastFixedIndex = long.MinValue;
 
             // RavenDB-26217: rows already copied under 'lastSlice'. A non-unique secondary index can hold
             // many rows per key, so on resume we skip exactly these instead of a constant 1.
@@ -562,16 +562,11 @@ namespace Voron.Impl.Compaction
                             if (fixedSizeIndex == null)
                                 throw new InvalidOperationException("Cannot compact table " + inputTable.Name + " because is has no local indexes, only global ones");
 
-                            foreach (var entry in inputTable.SeekForwardFrom(fixedSizeIndex, lastFixedIndex, lastFixedIndex > 0 ? 1 : 0))
+                            // fixed size index keys are unique, so a batch resumes at the first key it did not copy
+                            foreach (var entry in inputTable.SeekForwardFrom(fixedSizeIndex, lastFixedIndex, 0))
                             {
 
                                 token.ThrowIfCancellationRequested();
-                                // The table will take care of reconstructing indexes automatically
-                                outputTable.Insert(entry);
-                                copiedEntries++;
-                                transactionSize += entry.Size;
-
-                                ReportIfNeeded(sp, copiedTrees, totalTreesCount, copiedEntries, numberOfEntries, progressReport, $"Copying table tree '{treeName}'. Progress: {copiedEntries:#,#;;0}/{numberOfEntries:#,#;;0} entries.", treeName);
 
                                 // The transaction has surpassed the allowed
                                 // size before a flush
@@ -580,6 +575,13 @@ namespace Voron.Impl.Compaction
                                     lastFixedIndex = fixedSizeIndex.GetValue(entry);
                                     break;
                                 }
+
+                                // The table will take care of reconstructing indexes automatically
+                                outputTable.Insert(entry);
+                                copiedEntries++;
+                                transactionSize += entry.Size;
+
+                                ReportIfNeeded(sp, copiedTrees, totalTreesCount, copiedEntries, numberOfEntries, progressReport, $"Copying table tree '{treeName}'. Progress: {copiedEntries:#,#;;0}/{numberOfEntries:#,#;;0} entries.", treeName);
                                 innerTxr.ForgetAbout(entry.Id);
                             }
                         }
