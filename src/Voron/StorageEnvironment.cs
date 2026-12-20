@@ -879,9 +879,11 @@ namespace Voron
             if (tx?.LocalPossibleOldestReadTransaction != null)
                 return tx.LocalPossibleOldestReadTransaction.Value;
 
+            // a transaction the scan misses registers after it, so it reads this record or a later one
+            var latest = CurrentReadTransactionId;
             var oldestActive = ActiveTransactions.OldestTransaction;
 
-            var result = oldestActive == 0 ? CurrentReadTransactionId : Math.Min(CurrentReadTransactionId, oldestActive);
+            var result = oldestActive == 0 ? latest : Math.Min(latest, oldestActive);
             if (tx != null)
                 tx.LocalPossibleOldestReadTransaction = result;
             return result;

@@ -1155,7 +1155,7 @@ namespace Voron.Impl.Journal
                     _forTestingPurposes?.OnApplyLogsToDataFileUnderFlushingLock?.Invoke();
                     // a transaction the scan misses registers after it, so it sees this commit or a later one
                     long latestCommitted = _waj._env.CurrentReadTransactionId;
-                    long oldestActive = _waj._env.ActiveTransactions.ForceRecheckingOldestTransactionByFlusherThread();
+                    long oldestActive = _waj._env.ActiveTransactions.OldestTransaction;
                     long uptoTxIdExclusive = oldestActive == 0 ? latestCommitted + 1 : Math.Min(oldestActive, latestCommitted + 1);
                     _forTestingPurposes?.OnApplyLogsToDataFile_AfterScanningActiveTransactions?.Invoke();
 

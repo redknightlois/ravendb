@@ -96,9 +96,6 @@ public class RavenDB_25012: StorageTest
             {
                 while (DateTime.UtcNow < sampleUntil)
                 {
-                    // let flusher recalculate using ScanOldest
-                    Env.ActiveTransactions.ForceRecheckingOldestTransactionByFlusherThread();
-
                     if (haveActive.IsSet)
                     {
                         observedActive = true;
@@ -131,7 +128,6 @@ public class RavenDB_25012: StorageTest
         }
 
         // After all, there should be no leftovers and oldest should be 0
-        Env.ActiveTransactions.ForceRecheckingOldestTransactionByFlusherThread();
         Assert.Equal(0, Env.ActiveTransactions.OldestTransaction);
     }
 }

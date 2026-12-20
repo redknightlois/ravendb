@@ -17,9 +17,19 @@ namespace Voron.Util
     {
         private readonly RacyConcurrentBag _activeTxs = new RacyConcurrentBag(growthFactor: 64);
 
-        private long _oldestTransaction;
-
-        public long OldestTransaction => Volatile.Read(ref _oldestTransaction);
+        /// <summary>
+        /// The oldest id among the transactions registered during the scan, 0 when there are none. A transaction the scan
+        /// misses registers after it, so it reads a record at least as new as one the caller read before calling.
+        /// </summary>
+        public long OldestTransaction
+        {
+            get
+            {
+                // orders the caller's read of the latest record before the reads of the slots
+                Interlocked.MemoryBarrier();
+                return _activeTxs.ScanOldest();
+            }
+        }
 
         public void Add(LowLevelTransaction tx)
         {
@@ -29,83 +39,12 @@ namespace Voron.Util
             Debug.Assert(tx.Flags is not TransactionFlags.ReadWrite || tx.Id > 0,
                 $"Write transaction registered with id {tx.Id}, which cannot come from a published record");
 
-            var oldTx = _oldestTransaction;
             _activeTxs.Add(tx);
-            while (oldTx == 0 || oldTx > tx.Id)
-            {
-                var result = Interlocked.CompareExchange(ref _oldestTransaction, tx.Id, oldTx);
-                if (result == oldTx)
-                    break;
-                oldTx = result;
-            }
-        }
-
-        /// <summary>
-        /// Returns the oldest id among the transactions registered during the scan, 0 when there are none.
-        /// </summary>
-        public long ForceRecheckingOldestTransactionByFlusherThread()
-        {
-            // RavenDB-13302
-            // this is being run from the flusher, since we can afford to 
-            // do an actual here, without stopping transaction speed
-
-            var oldTx = Volatile.Read(ref _oldestTransaction);
-            Interlocked.MemoryBarrier();
-            var currentOldest = _activeTxs.ScanOldest();
-            if (oldTx != currentOldest)
-            {
-                // this is optimistic, but doesn't matter, we'll be called again anyway
-                Interlocked.CompareExchange(ref _oldestTransaction, currentOldest, oldTx);
-            }
-
-            return currentOldest;
         }
 
         public bool TryRemove(LowLevelTransaction tx)
         {
-            if (_activeTxs.Remove(tx) == false)
-                return false;
-
-            var oldTx = _oldestTransaction;
-
-            // PERF: No point in trying to scan for older transactions, the current 
-            // transaction is already the latest published one, so we won't change it
-            long latestReadTransactionId = tx.Environment.CurrentStateRecord.TransactionId;
-            if (latestReadTransactionId == oldTx)
-                return true;
-
-            if (tx.Flags is TransactionFlags.ReadWrite)
-            {
-                if (_activeTxs.HasTransactions == false)
-                {
-                    // We are in a write transaction, and there aren't any current read transactions _right now_.
-                    // The idea is to move the oldest transaction marker to the latest value we can. We cannot use the current transaction id
-                    // because we haven't finished publishing that. Instead, we mark the oldest transaction as the current published transaction.
-                    // This way, if a new read transaction is started _after_ this line, but before we finalize the commit, the oldest transaction
-                    // on record would match it.
-                    Interlocked.CompareExchange(ref _oldestTransaction, latestReadTransactionId, oldTx);
-                }
-                // ReSharper disable once RedundantIfElseBlock
-                else
-                {
-                    // nothing to do here, we'll let the cleanup of the read transactions to move it for us.
-                }
-
-                return true;
-            }
-
-            while (tx.Id <= oldTx)
-            {
-                var currentOldest = _activeTxs.ScanOldest(); // This is non-thread safe call (therefor from time to time we ForceRecheckingOldestTransactionByFlusherThread)
-                if (currentOldest == tx.Id) // another tx with same id, they can cleanup after us
-                    break;
-                var result = Interlocked.CompareExchange(ref _oldestTransaction, currentOldest, oldTx);
-                if (result == oldTx)
-                    break;
-                oldTx = result;
-            }
-
-            return true;
+            return _activeTxs.Remove(tx);
         }
 
 
@@ -312,8 +251,6 @@ namespace Voron.Util
                 copy = result;
             }
         }
-
-        public bool HasTransactions => _inUse.IsZero == false;
 
         public long ScanOldest()
         {
