@@ -151,15 +151,17 @@ namespace Voron.Impl.FileHeaders
                 if (_disposed)
                     throw new ObjectDisposedException("Cannot access the header after it was disposed");
 
-                modifyAction?.Invoke(ref _theHeader);
-          
-                _revision++;
-                _theHeader.HeaderRevision = _revision;
+                // the next header becomes current only once it is written, so after a failed write the next one goes to the same file
+                var header = _theHeader;
+                modifyAction?.Invoke(ref header);
 
-                var file = HeaderFileNames[_revision & 1];
-                var buffer = MemoryMarshal.AsBytes(new Span<FileHeader>(ref _theHeader));
-                _theHeader.Hash = Hashing.XXHash64.CalculateInline(buffer[..^sizeof(ulong)], (ulong)_theHeader.TransactionId);
-                env.Options.WriteHeader(file, _theHeader);
+                header.HeaderRevision = _revision + 1;
+                var buffer = MemoryMarshal.AsBytes(new Span<FileHeader>(ref header));
+                header.Hash = Hashing.XXHash64.CalculateInline(buffer[..^sizeof(ulong)], (ulong)header.TransactionId);
+                env.Options.WriteHeader(HeaderFileNames[header.HeaderRevision & 1], header);
+
+                _theHeader = header;
+                _revision = header.HeaderRevision;
             }
             finally
             {

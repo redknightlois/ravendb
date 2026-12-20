@@ -197,6 +197,56 @@ public class JournalIncarnationAndHoles(ITestOutputHelper output) : RavenTestBas
         Assert.True(File.Exists(journalFile), "a journal that failed the recovery holds acknowledged transactions and must be kept");
     }
 
+    [RavenFact(RavenTestCategory.Voron)]
+    public void AHeaderWriteAfterAFailedOneLeavesTheLastDurableHeaderInPlace()
+    {
+        var path = NewDataPath();
+        IOExtensions.DeleteDirectory(path);
+        var headers = new[] { Path.Combine(path, "headers.one"), Path.Combine(path, "headers.two") };
+
+        int durable, written;
+        using (var options = CreateOptions(path, recoveryErrors: [], encrypted: false))
+        using (var env = new StorageEnvironment(options))
+        {
+            durable = CommitAndSync(env, headers, "k1");
+
+            // the next header write fails and leaves its file torn
+            var other = headers[1 - durable];
+            File.Delete(other);
+            Directory.CreateDirectory(other);
+            Assert.ThrowsAny<Exception>(() => CommitAndSync(env, headers, "k2"));
+            Directory.Delete(other);
+
+            written = CommitAndSync(env, headers, "k3");
+        }
+
+        Assert.NotEqual(durable, written);
+
+        // a crash during that write tears it
+        File.WriteAllBytes(headers[written], new byte[new FileInfo(headers[written]).Length]);
+
+        using (var options = CreateOptions(path, recoveryErrors: [], encrypted: false))
+        using (var env = new StorageEnvironment(options))
+        {
+            AssertKeys(env, present: ["k1", "k2", "k3"], missing: []);
+        }
+    }
+
+    // returns the index of the header file the sync wrote
+    private static int CommitAndSync(StorageEnvironment env, string[] headers, string key)
+    {
+        using (var tx = env.WriteTransaction())
+        {
+            tx.CreateTree("t").Add(key, "v");
+            tx.Commit();
+        }
+
+        env.FlushLogToDataFile();
+        var before = headers.Select(h => File.Exists(h) ? File.ReadAllBytes(h) : null).ToArray();
+        Assert.True(env.SyncDataFileImmediately());
+        return Enumerable.Range(0, headers.Length).Single(i => File.Exists(headers[i]) && (before[i] is null || before[i].AsSpan().SequenceEqual(File.ReadAllBytes(headers[i])) == false));
+    }
+
     [RavenTheory(RavenTestCategory.Voron)]
     [InlineData(false)]
     [InlineData(true)]
