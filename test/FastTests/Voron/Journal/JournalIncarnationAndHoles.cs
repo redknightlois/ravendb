@@ -149,6 +149,57 @@ public class JournalIncarnationAndHoles(ITestOutputHelper output) : RavenTestBas
     [RavenTheory(RavenTestCategory.Voron)]
     [InlineData(false)]
     [InlineData(true)]
+    public void HoleWithoutAWatermarkIsAHardErrorWhenTheLastSyncedJournalIsAllowedToBeMissing(bool encrypted)
+    {
+        var path = NewDataPath();
+        IOExtensions.DeleteDirectory(path);
+
+        string journalFile;
+        Guid journalId;
+        using (var options = CreateOptions(path, recoveryErrors: [], encrypted))
+        using (var env = new StorageEnvironment(options))
+        {
+            for (int i = 1; i <= 9; i++)
+            {
+                if (i == 4)
+                {
+                    // the header now allows the synced journal to be missing, and the next transactions go to a new journal
+                    env.FlushLogToDataFile();
+                    Assert.True(env.SyncDataFileImmediately());
+                    env.Journal.Applicator.DeleteCurrentAlreadyFlushedJournal();
+                }
+
+                using var tx = env.WriteTransaction();
+                tx.CreateTree("t").Add("k" + i, "v");
+                tx.Commit();
+            }
+
+            journalFile = Path.Combine(path, "Journals", StorageEnvironmentOptions.JournalName(env.CurrentStateRecord.Journal.Number));
+            journalId = env.HeaderAccessor.JournalId;
+        }
+
+        var bytes = File.ReadAllBytes(journalFile);
+        var own = ReadEntries(bytes, journalId).Entries.Where(e => e.JournalId == journalId).ToList();
+        Assert.Equal(6, own.Count);
+
+        CorruptPayload(bytes, own[^2]);
+        SetDurableTxIdDelta(bytes, own[^1], 0);
+        File.WriteAllBytes(journalFile, bytes);
+
+        using (var options = CreateOptions(path, recoveryErrors: [], encrypted))
+        {
+            Assert.Throws<InvalidJournalException>(() =>
+            {
+                using var env = new StorageEnvironment(options);
+            });
+        }
+
+        Assert.True(File.Exists(journalFile), "a journal that failed the recovery holds acknowledged transactions and must be kept");
+    }
+
+    [RavenTheory(RavenTestCategory.Voron)]
+    [InlineData(false)]
+    [InlineData(true)]
     public void InvalidTransactionAtTheEndOfAJournalWithOurTransactionsInALaterOneRecoversPartiallyAndKeepsTheLaterJournals(bool encrypted)
     {
         var path = NewDataPath();

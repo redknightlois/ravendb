@@ -627,7 +627,8 @@ namespace Voron.Impl.Journal
                         continue;
                     }
 
-                    if (journalNumber == lastJournal.Value && logInfo.Flags.HasFlag(JournalInfoFlags.IgnoreMissingLastSyncJournal))
+                    if (journalNumber == lastJournal.Value && logInfo.Flags.HasFlag(JournalInfoFlags.IgnoreMissingLastSyncJournal) &&
+                        _env.Options.JournalExists(journalNumber) == false)
                     {
                         addToInitLog?.Invoke(LogLevel.Warn,
                             $"Missing journal {journalNumber} @ {_env.Options}. Skipping this journal and keep going the recovery operation because '{nameof(JournalInfoFlags.IgnoreMissingLastSyncJournal)}' flag is set");
