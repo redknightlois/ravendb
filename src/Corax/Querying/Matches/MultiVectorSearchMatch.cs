@@ -30,7 +30,6 @@ public struct MultiVectorSearchMatch : IPostFilterMatch
 
     // Number of documents to be directly scanned instead of ANN / Exact on HNSW.
     private readonly int _scanningThreshold;
-    private readonly Random _random;
     private bool _scanningQuery;
 
 
@@ -63,7 +62,7 @@ public struct MultiVectorSearchMatch : IPostFilterMatch
     private IQueryMatch _filterQuery;
 
     public MultiVectorSearchMatch(IndexSearcher searcher, in FieldMetadata metadata, in VectorValue[] vectorsToSearch, in float minimumMatch, in int numberOfCandidates,
-        in bool isExact, in bool sortByScore, IQueryMatch filterQuery, int scanningThreshold = ScanningThreshold, Random random = null)
+        in bool isExact, in bool sortByScore, IQueryMatch filterQuery, int scanningThreshold = ScanningThreshold)
     {
         _indexSearcher = searcher;
         _metadata = metadata;
@@ -73,7 +72,6 @@ public struct MultiVectorSearchMatch : IPostFilterMatch
         _isExact = isExact;
         _filterQuery = filterQuery;
         _scanningThreshold = scanningThreshold;
-        _random = random;
         IsBoosting = true;
         _sortByScore = sortByScore;
         _isEmpty = false;
@@ -159,6 +157,7 @@ public struct MultiVectorSearchMatch : IPostFilterMatch
 
         _matches.Init(_indexSearcher.Allocator, 128);
         _distances.Init(_indexSearcher.Allocator, 128);
+        RoaringBitmap? filter = _filterQuery != null ? _filterResults : null;
         for (var i = 0; i < _vectorsToSearch.Length; ++i)
         {
             // Invariant: when a new retriever starts, the shared priority queues on SearchState
@@ -169,10 +168,9 @@ public struct MultiVectorSearchMatch : IPostFilterMatch
             var vector = _vectorsToSearch[i].GetEmbeddingMemory();
             var vectorSearcher = (_isExact) switch
             {
-                _ when _scanningQuery => Hnsw.ExactNearest(sharedSearchState, _numberOfCandidates, vector, _minimumMatch, false, _nodesIdsToScan),
-                true => Hnsw.ExactNearest(sharedSearchState, _numberOfCandidates, vector, _minimumMatch, _filterQuery != null, null),
-                false when _filterQuery != null => Hnsw.ApproximateFilteredNearest(sharedSearchState, _numberOfCandidates, vector, _minimumMatch, new IndexSearcher.VectorSearchUtils.RandomNodesFromFilterEnumerator(_indexSearcher, _metadata, _filterResults, _random)),
-                false => Hnsw.ApproximateNearest(sharedSearchState, _numberOfCandidates, vector, _minimumMatch, _filterQuery != null),
+                _ when _scanningQuery => Hnsw.ExactNearest(sharedSearchState, _numberOfCandidates, vector, _minimumMatch, nodesToScan: _nodesIdsToScan),
+                true => Hnsw.ExactNearest(sharedSearchState, _numberOfCandidates, vector, _minimumMatch),
+                false => Hnsw.ApproximateNearest(sharedSearchState, _numberOfCandidates, vector, _minimumMatch, filter),
             };
 
             if (i == 0)
