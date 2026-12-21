@@ -119,8 +119,8 @@ public unsafe partial class Hnsw
         return graphs;
     }
 
-    // A Corax tree can hold a user-named key, but never a value of the size of the options.
-    internal static bool IsGraph(Tree tree) => tree.GetDataSize(OptionsSlice) == sizeof(Options);
+    // A Corax tree can hold a user-named key, but never a value of the size of the options, and a graph tree never has compressed leaves.
+    internal static bool IsGraph(Tree tree) => tree.IsLeafCompressionSupported == false && tree.Read(OptionsSlice)?.Reader.Length == sizeof(Options);
 
     /// <summary>
     /// Translates a minimum similarity on the [0, 1] scale into the maximum distance the similarity method reports for

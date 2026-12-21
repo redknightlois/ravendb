@@ -104,6 +104,42 @@ public class VectorGraphFormatResetTests(ITestOutputHelper output) : RavenTestBa
         Assert.Equal(rebuiltCreated, (await store.Maintenance.SendAsync(new GetIndexStatisticsOperation(vectorIndexName))).CreatedTimestamp);
     }
 
+    // The map results of a reduce key that outgrows its nested section move to a tree of its own, created with compressed leaves. The graph version check
+    // that runs when the index opens reads every tree of the index, that one included.
+    [RavenFact(RavenTestCategory.Vector | RavenTestCategory.Indexes)]
+    public async Task AMapReduceIndexWithCompressedMapResultsOpens()
+    {
+        const int orders = 2_000;
+        var options = Options.ForSearchEngine(RavenSearchEngineMode.Corax);
+        options.RunInMemory = false;
+        options.Path = NewDataPath();
+        options.ModifyDatabaseRecord += record => record.Settings[RavenConfiguration.GetKey(x => x.Core.ThrowIfAnyIndexCannotBeOpened)] = "false";
+        using var store = GetDocumentStore(options);
+
+        await using (var bulk = store.BulkInsert())
+        {
+            for (var i = 0; i < orders; i++)
+                await bulk.StoreAsync(new Order { Company = "companies/1" });
+        }
+
+        await store.Maintenance.SendAsync(new PutIndexesOperation(new IndexDefinition
+        {
+            Name = "Totals",
+            Maps = { "from order in docs.Orders select new { order.Company, Count = 1 }" },
+            Reduce = "from result in results group result by result.Company into g select new { Company = g.Key, Count = g.Sum(x => x.Count) }"
+        }));
+        Indexes.WaitForIndexing(store);
+
+        await Restart(store);
+
+        var database = await GetDatabase(store.Database);
+        Assert.IsNotType<FaultyInMemoryIndex>(database.IndexStore.GetIndex("Totals"));
+        Indexes.WaitForIndexing(store);
+        using var session = store.OpenAsyncSession();
+        var total = Assert.Single(await session.Advanced.AsyncRawQuery<Total>("from index 'Totals'").ToListAsync());
+        Assert.Equal(orders, total.Count);
+    }
+
     private async Task Restart(IDocumentStore store)
     {
         Assert.True((await store.Maintenance.Server.SendAsync(new ToggleDatabasesStateOperation(store.Database, disable: true))).Success);
@@ -188,5 +224,16 @@ public class VectorGraphFormatResetTests(ITestOutputHelper output) : RavenTestBa
     {
         public string Id { get; set; }
         public float[] Vector { get; set; }
+    }
+
+    private class Order
+    {
+        public string Company { get; set; }
+    }
+
+    private class Total
+    {
+        public string Company { get; set; }
+        public int Count { get; set; }
     }
 }
