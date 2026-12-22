@@ -144,23 +144,19 @@ internal static class VectorHelpers
 
         builderParameters.Index.IndexFieldsPersistence.TryReadVectorSourceEmbeddingType(fieldName, out var vectorSourceEmbeddingType);
 
-        var defaultVectorOptions = vectorSourceEmbeddingType switch
+        return vectorSourceEmbeddingType switch
         {
             VectorEmbeddingType.Single => VectorOptions.Default,
             VectorEmbeddingType.Text => VectorOptions.DefaultText,
             _ => throw new InvalidDataException(
                 $"Unknown vector source embedding type: {vectorSourceEmbeddingType}. Implicit configuration support only single and text vector source embedding types.")
         };
-
-        indexField.Vector = defaultVectorOptions;
-
-        return defaultVectorOptions;
     }
 
-    internal static void ThrowDifferentNumberOfDimensions(in IndexField indexField, in string fieldName, in VectorValue transformedEmbedding,
+    internal static void ThrowDifferentNumberOfDimensions(VectorOptions vectorOptions, in string fieldName, in VectorValue transformedEmbedding,
         in int numberOfDimensions)
     {
-        var (storedDimensions, inputDimensions) = indexField.Vector.DestinationEmbeddingType switch
+        var (storedDimensions, inputDimensions) = vectorOptions.DestinationEmbeddingType switch
         {
             VectorEmbeddingType.Single => (numberOfDimensions / sizeof(float), transformedEmbedding.Length / sizeof(float)),
             VectorEmbeddingType.Int8 => (numberOfDimensions - sizeof(float), transformedEmbedding.Length - sizeof(float)),

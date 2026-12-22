@@ -128,6 +128,7 @@ internal static partial class QueryPlanBuilder
     {
         Debug.Assert(exec.ClauseType ==ClauseType.Vector);
         IndexField indexField;
+        VectorOptions vectorOptions;
         string embeddingsGenerationTaskIdentifier;
 
         var vec = exec.Vector;
@@ -178,7 +179,7 @@ internal static partial class QueryPlanBuilder
             }
 
             embeddingsGenerationTaskIdentifier = vec.AiTaskName;
-            var vectorOptions = VectorHelpers.GetExplicitVectorOptions(builderParameters, fieldName, out indexField);
+            vectorOptions = VectorHelpers.GetExplicitVectorOptions(builderParameters, fieldName, out indexField);
             if (vectorOptions != null)
             {
                 vectorOptions = new VectorOptions()
@@ -209,14 +210,14 @@ internal static partial class QueryPlanBuilder
         int numberOfDimensions;
         if (VectorHelpers.TryRetrieveEmbeddingsGenerationTaskIdentifier(builderParameters, fieldName, out embeddingsGenerationTaskIdentifier))
         {
-            var vectorOptions = VectorHelpers.GetExplicitVectorOptions(builderParameters, fieldName, out indexField);
+            vectorOptions = VectorHelpers.GetExplicitVectorOptions(builderParameters, fieldName, out indexField);
             transformedEmbeddings = VectorHelpers.GetEmbeddingsForQueryParameter(builderParameters, valueType, value, embeddingsGenerationTaskIdentifier, vectorOptions, fieldName);
 
             CaptureVectorHighlighting(builderParameters, exec, embeddingsGenerationTaskIdentifier, minimumMatch, transformedEmbeddings.SingleVector, transformedEmbeddings.MultiVector);
         }
         else
         {
-            VectorOptions vectorOptions = VectorHelpers.GetOptions(builderParameters, fieldName, out indexField);
+            vectorOptions = VectorHelpers.GetOptions(builderParameters, fieldName, out indexField);
 
             if (builderParameters.Index.IndexFieldsPersistence.TryReadNumberOfDimensions(fieldName, out numberOfDimensions) == false)
                 return CoraxVectorItem.BuildEmpty(builderParameters); // no vector indexed
@@ -305,7 +306,7 @@ internal static partial class QueryPlanBuilder
             // When the query vector's true (pre-packing) dimension count is known, validate it exactly against the
             // field's configured dimensions. This catches sub-byte mismatches on bit-packed Binary fields that the
             // byte-length check below cannot — ceil(dims/8) is not injective, so e.g. 9 and 10 dims both pack to 2 bytes.
-            if (vector.SourceDimensions > 0 && indexField.Vector?.Dimensions is int fieldDimensions && vector.SourceDimensions != fieldDimensions)
+            if (vector.SourceDimensions > 0 && vectorOptions?.Dimensions is int fieldDimensions && vector.SourceDimensions != fieldDimensions)
             {
                 using (vector)
                     PortableExceptions.Throw<InvalidDataException>(
@@ -315,7 +316,7 @@ internal static partial class QueryPlanBuilder
             if (numberOfDimensions != vector.Length)
             {
                 using (vector)
-                    VectorHelpers.ThrowDifferentNumberOfDimensions(indexField, fieldName, vector, numberOfDimensions);
+                    VectorHelpers.ThrowDifferentNumberOfDimensions(vectorOptions, fieldName, vector, numberOfDimensions);
             }
         }
     }
