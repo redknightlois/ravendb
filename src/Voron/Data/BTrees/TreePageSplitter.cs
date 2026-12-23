@@ -92,6 +92,7 @@ namespace Voron.Data.BTrees
                         // been in the compressed portion and not removed by the calling
                         // code
                         _tree.RemoveLeafNode(_pageDecompressed);
+                        _pageDecompressed.MustBeWrittenBack = true;
 
                         if (_pageDecompressed.NumberOfEntries == 0)
                         {

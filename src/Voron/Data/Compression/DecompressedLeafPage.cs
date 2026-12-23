@@ -29,8 +29,8 @@ namespace Voron.Data.Compression
 
         public DecompressionUsage Usage;
 
-        // the Write decompression applied deferred work (tombstones, updates) to the tree state, the original page must be rewritten from this one.
-        // Reset once that happened, a cached copy must not force another write-back later
+        // An entry was removed or replaced in this page and the original page still has the old one. The original page must be rewritten from this page.
+        // Reset after the rewrite, a cached copy must not cause another one.
         public bool MustBeWrittenBack;
 
         public void Dispose()
