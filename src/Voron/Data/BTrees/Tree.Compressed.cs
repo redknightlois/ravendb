@@ -167,64 +167,14 @@ namespace Voron.Data.BTrees
 
                 using (TreeNodeHeader.ToSlicePtr(_tx.Allocator, uncompressedNode, out Slice nodeKey))
                 {
+                    // if the key was updated or deleted, the decompressed page still has its old entry
+                    int index = RemoveOldEntry(decompressedPage, nodeKey, usage);
+
                     if (uncompressedNode->Flags == TreeNodeFlags.CompressionTombstone)
-                    {
-                        HandleTombstone(decompressedPage, nodeKey, usage);
                         continue;
-                    }
 
                     if (decompressedPage.HasSpaceFor(_llt, TreeSizeOf.NodeEntry(uncompressedNode)) == false)
                         throw new InvalidOperationException("Could not add uncompressed node to decompressed page");
-
-                    int index;
-
-                    if (decompressedPage.NumberOfEntries > 0)
-                    {
-                        using (decompressedPage.GetNodeKey(_llt, decompressedPage.NumberOfEntries - 1, out Slice lastKey))
-                        {
-                            // optimization: it's very likely that uncompressed nodes have greater keys than compressed ones 
-                            // when we insert sequential keys
-
-                            var cmp = SliceComparer.CompareInline(nodeKey, lastKey);
-
-                            switch (cmp)
-                            {
-                                case > 0:
-                                    index = decompressedPage.NumberOfEntries;
-                                    break;
-                                case 0:
-
-                                    // update of the last entry, just decrement NumberOfEntries in the page and
-                                    // put it at the last position
-                                    index = decompressedPage.NumberOfEntries - 1;
-                                    decompressedPage.Lower -= Constants.Tree.NodeOffsetSize;
-                                    break;
-                                default:
-                                {
-                                    index = decompressedPage.NodePositionFor(_llt, nodeKey);
-                                    if (decompressedPage.LastMatch == 0) // update
-                                    {
-                                        decompressedPage.RemoveNode(index);
-
-                                        if (usage == DecompressionUsage.Write)
-                                        {
-                                            ref var state = ref State.Modify();
-                                            state.NumberOfEntries--;
-
-                                            decompressedPage.MustBeWrittenBack = true;
-                                        }
-                                    }
-
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    else
-                    {
-                        // all uncompressed nodes were compression tombstones which deleted all entries from the decompressed page
-                        index = 0;
-                    }
 
                     switch (uncompressedNode->Flags)
                     {
@@ -246,12 +196,13 @@ namespace Voron.Data.BTrees
             }
         }
 
-        private void HandleTombstone(DecompressedLeafPage decompressedPage, Slice nodeKey, DecompressionUsage usage)
+        // returns the position where the key belongs in the decompressed page
+        private int RemoveOldEntry(DecompressedLeafPage decompressedPage, Slice nodeKey, DecompressionUsage usage)
         {
             decompressedPage.Search(_llt, nodeKey);
 
             if (decompressedPage.LastMatch != 0)
-                return;
+                return decompressedPage.LastSearchPosition;
 
             var node = decompressedPage.GetNode(decompressedPage.LastSearchPosition);
 
@@ -270,6 +221,8 @@ namespace Voron.Data.BTrees
             }
 
             decompressedPage.RemoveNode(decompressedPage.LastSearchPosition);
+
+            return decompressedPage.LastSearchPosition;
         }
 
         private void DeleteOnCompressedPage(TreePage page, Slice keyToDelete, ref TreeCursorConstructor cursorConstructor)
