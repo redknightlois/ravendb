@@ -197,6 +197,7 @@ namespace Voron.Data.BTrees
                                     // update of the last entry, just decrement NumberOfEntries in the page and
                                     // put it at the last position
                                     index = decompressedPage.NumberOfEntries - 1;
+                                    FreeOldEntry(decompressedPage, index, usage);
                                     decompressedPage.Lower -= Constants.Tree.NodeOffsetSize;
                                     break;
                                 default:
@@ -204,15 +205,8 @@ namespace Voron.Data.BTrees
                                     index = decompressedPage.NodePositionFor(_llt, nodeKey);
                                     if (decompressedPage.LastMatch == 0) // update
                                     {
+                                        FreeOldEntry(decompressedPage, index, usage);
                                         decompressedPage.RemoveNode(index);
-
-                                        if (usage == DecompressionUsage.Write)
-                                        {
-                                            ref var state = ref State.Modify();
-                                            state.NumberOfEntries--;
-
-                                            decompressedPage.MustBeWrittenBack = true;
-                                        }
                                     }
 
                                     break;
@@ -253,23 +247,28 @@ namespace Voron.Data.BTrees
             if (decompressedPage.LastMatch != 0)
                 return;
 
-            var node = decompressedPage.GetNode(decompressedPage.LastSearchPosition);
-
-            if (usage == DecompressionUsage.Write)
-            {
-                ref var state = ref State.Modify();
-                state.NumberOfEntries--;
-
-                decompressedPage.MustBeWrittenBack = true;
-
-                if (node->Flags == TreeNodeFlags.PageRef)
-                {
-                    var overflowPage = GetReadOnlyTreePage(node->PageNumber);
-                    FreePage(overflowPage);
-                }
-            }
-
+            FreeOldEntry(decompressedPage, decompressedPage.LastSearchPosition, usage);
             decompressedPage.RemoveNode(decompressedPage.LastSearchPosition);
+        }
+
+        // the entry was updated or deleted after the page was compressed, must be called before it is removed from the decompressed page
+        private void FreeOldEntry(DecompressedLeafPage decompressedPage, int index, DecompressionUsage usage)
+        {
+            if (usage != DecompressionUsage.Write)
+                return;
+
+            ref var state = ref State.Modify();
+            state.NumberOfEntries--;
+
+            decompressedPage.MustBeWrittenBack = true;
+
+            var node = decompressedPage.GetNode(index);
+
+            if (node->Flags == TreeNodeFlags.PageRef)
+            {
+                var overflowPage = GetReadOnlyTreePage(node->PageNumber);
+                FreePage(overflowPage);
+            }
         }
 
         private void DeleteOnCompressedPage(TreePage page, Slice keyToDelete, ref TreeCursorConstructor cursorConstructor)
