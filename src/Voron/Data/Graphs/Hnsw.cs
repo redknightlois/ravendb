@@ -654,7 +654,16 @@ public unsafe partial class Hnsw
 
         public float Distance(UnmanagedSpan src, UnmanagedSpan dst)
         {
-            return SimilarityCalc(src.ToSpan(), dst.ToSpan());
+            return DistanceBetween(src.ToSpan(), dst.ToSpan());
+        }
+
+        // A vector that holds NaN or infinity has no direction, it counts as unrelated to all others. NaN would stop a search
+        // from accepting nearer nodes, as it is less than every number in a queue and compares false with all of them.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private float DistanceBetween(ReadOnlySpan<byte> a, ReadOnlySpan<byte> b)
+        {
+            var distance = SimilarityCalc(a, b);
+            return float.IsNaN(distance) ? 1f : distance;
         }
 
         public float Distance(ReadOnlySpan<byte> vector, int fromIdx, int toIdx)
@@ -670,7 +679,7 @@ public unsafe partial class Hnsw
                 return to.QueryDistanceValue;
 
             Span<byte> v2 = to.GetVector(this);
-            var distance = SimilarityCalc(vector, v2);
+            var distance = DistanceBetween(vector, v2);
 
             return distance;
         }
@@ -706,7 +715,7 @@ public unsafe partial class Hnsw
         {
             Span<byte> v2 = to.GetVector(this);
             vectorReadCounter++;
-            var distance = SimilarityCalc(vector, v2);
+            var distance = DistanceBetween(vector, v2);
             to.QueryDistanceValue = distance;
             to.QueryDistanceVersion = _queryVectorVersion;
             return distance;
