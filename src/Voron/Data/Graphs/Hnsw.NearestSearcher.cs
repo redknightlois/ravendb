@@ -155,37 +155,43 @@ public unsafe partial class Hnsw
 
                     _searchState.GetNodeByIndex(cur).Visited = visitedCounter;
                     var isFull = threshold > float.NegativeInfinity;
-                    _searchState.ResolveEdgeIndexes(cur, _level, ref _nodeIds, ref _indexes);
-
-                    // Pin loop locals: NativeList field reads through `this` force the JIT to
-                    // reload the storage pointer on every candidate.
-                    int indexesCount = _indexes.Count;
-                    int* indexesPtr = _indexes.RawItems;
-                    for (int i = 0; i < indexesCount; i++)
+                    // The edges of one level may not connect all of its nodes. While the queues have room, the edges of the upper levels lead to the
+                    // parts that cannot be reached otherwise.
+                    int level = _level;
+                    do
                     {
-                        var nextIndex = indexesPtr[i];
-                        ref var next = ref _searchState.GetNodeByIndex(nextIndex);
-                        if (next.Visited == visitedCounter)
-                            continue; // already checked
-                        next.Visited = visitedCounter;
+                        _searchState.ResolveEdgeIndexes(cur, level, ref _nodeIds, ref _indexes);
 
-                        // Prefetch the next unvisited neighbor's vector data to overlap
-                        // cache-miss latency with the current distance computation.
-                        PrefetchNextNeighborVector(indexesPtr, indexesCount, i + 1, visitedCounter);
+                        // Pin loop locals: NativeList field reads through `this` force the JIT to
+                        // reload the storage pointer on every candidate.
+                        int indexesCount = _indexes.Count;
+                        int* indexesPtr = _indexes.RawItems;
+                        for (int i = 0; i < indexesCount; i++)
+                        {
+                            var nextIndex = indexesPtr[i];
+                            ref var next = ref _searchState.GetNodeByIndex(nextIndex);
+                            if (next.Visited == visitedCounter)
+                                continue; // already checked
+                            next.Visited = visitedCounter;
 
-                        var isDeleted = (next.PostingListId & Constants.Graphs.VectorId.EnsureIsSingleMask) == Constants.Graphs.VectorId.Tombstone;
+                            // Prefetch the next unvisited neighbor's vector data to overlap
+                            // cache-miss latency with the current distance computation.
+                            PrefetchNextNeighborVector(indexesPtr, indexesCount, i + 1, visitedCounter);
 
-                        float nextDist = -_searchState.QueryDistance(_vector.Span, ref next, ref _vectorReadCounter);
-                        if (isFull && (threshold < nextDist) == false)
-                            continue;
+                            var isDeleted = (next.PostingListId & Constants.Graphs.VectorId.EnsureIsSingleMask) == Constants.Graphs.VectorId.Tombstone;
 
-                        candidatesQ.Enqueue(nextIndex, -nextDist);
-                        if (isDeleted == false || _flags.HasFlag(NearestEdgesFlags.FilterNodesWithEmptyPostingLists) is false)
-                            Keep(nextIndex, next.PostingListId, nextDist);
+                            float nextDist = -_searchState.QueryDistance(_vector.Span, ref next, ref _vectorReadCounter);
+                            if (isFull && (threshold < nextDist) == false)
+                                continue;
 
-                        threshold = Threshold();
-                        isFull = threshold > float.NegativeInfinity;
-                    }
+                            candidatesQ.Enqueue(nextIndex, -nextDist);
+                            if (isDeleted == false || _flags.HasFlag(NearestEdgesFlags.FilterNodesWithEmptyPostingLists) is false)
+                                Keep(nextIndex, next.PostingListId, nextDist);
+
+                            threshold = Threshold();
+                            isFull = threshold > float.NegativeInfinity;
+                        }
+                    } while (isFull == false && ++level < _searchState.GetNodeByIndex(cur).GetLevelCount());
                 }
 
                 ProcessResults();
