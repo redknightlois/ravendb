@@ -262,4 +262,55 @@ public class GraphsVectorRemovals(ITestOutputHelper output) : StorageTest(output
             Assert.Equal(0, read);
         }
     }
+
+    [RavenFact(RavenTestCategory.Voron | RavenTestCategory.Vector)]
+    public void RemovingEveryEntryOfAVectorGivesBackItsPages()
+    {
+        using var _ = Slice.From(Allocator, TreeNameConst, out var treeName);
+        var vector = MemoryMarshal.Cast<float, byte>(new[] { 0.1f, 0.2f, 0.3f, 0.4f }).ToArray();
+        var random = new Random(1);
+
+        using (var wTx = Env.WriteTransaction())
+        {
+            Hnsw.Create(wTx.LowLevelTransaction, treeName, VectorSizeInBytes, 3, 12, VectorEmbeddingType.Single);
+            wTx.Commit();
+        }
+
+        var usedPages = PagesInUseAfterAddingAndRemovingEntries();
+        Assert.Equal(usedPages, PagesInUseAfterAddingAndRemovingEntries());
+        Assert.Equal(usedPages, PagesInUseAfterAddingAndRemovingEntries());
+
+        long PagesInUseAfterAddingAndRemovingEntries()
+        {
+            const int entries = 20_000;
+            byte[] vectorHash = null;
+
+            Write(registration =>
+            {
+                for (long id = 1; id <= entries; id++)
+                    vectorHash = registration.Register(id << 2, vector).ToSpan().ToArray();
+            });
+
+            Write(registration =>
+            {
+                for (long id = 1; id <= entries; id++)
+                    registration.Remove(id << 2, vectorHash);
+            });
+
+            using var rTx = Env.ReadTransaction();
+            return Env.NextPageNumber - Env.FreeSpaceHandling.GetFreePagesCount(rTx.LowLevelTransaction);
+        }
+
+        void Write(Action<Hnsw.Registration> action)
+        {
+            using var wTx = Env.WriteTransaction();
+            using (var registration = Hnsw.RegistrationFor(wTx.LowLevelTransaction, treeName, random))
+            {
+                action(registration);
+                registration.Commit(CancellationToken.None);
+            }
+
+            wTx.Commit();
+        }
+    }
 }

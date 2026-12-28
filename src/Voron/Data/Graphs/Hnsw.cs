@@ -1605,6 +1605,7 @@ public unsafe partial class Hnsw
             {
                 _largePostingListSet ??= _searchState.Llt.Transaction.OpenPostingList(Constants.PostingList.PostingListRegister);
                 _largePostingListSet.Remove((long)postingListId);
+                PostingList.Delete(_searchState.Llt, postingListState);
                 Container.Delete(_searchState.Llt, _searchState.Options.Container, postingListId);
                 return 0;
             }
