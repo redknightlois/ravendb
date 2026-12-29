@@ -38,9 +38,10 @@ internal static partial class QueryPlanBuilder
 
         CoraxSortingStrategy? forcedSort = TryGetForcedSortStrategy(ctx.PlanParams.QueryParameters); //  $rvn_corax_sort - use can force sorting strategy
 
+        // The strategy is cached with the plan. The values of the query and the rows without a sort value are not, so the compound strategies check them each time.
         switch (effective)
         {
-            case ExecutionStrategy.CompoundKeyLookup:
+            case ExecutionStrategy.CompoundKeyLookup when TryCreateCompoundExactMatch(ref ctx, out exec.StrategyGateReason):
             {
                 var innerMatch = ConstructCompoundExact(ref ctx);
                 if (innerMatch is null) goto default;
@@ -50,7 +51,8 @@ internal static partial class QueryPlanBuilder
                     : (ApplyForcedSort(OrderBy(ctx.BuilderParams, innerMatch, ctx.OrderByFields), forcedSort), innerMatch);
             }
             // On the cases rather than in SelectExecutionStrategy: a forced $rvn_corax_strategy skips selection.
-            case ExecutionStrategy.CompoundSortedScan when orderByFields != null && compiledPlan.SortElisionDiverged == false: // no order by -> bitmap is more efficient 
+            case ExecutionStrategy.CompoundSortedScan when orderByFields != null && compiledPlan.SortElisionDiverged == false &&
+                                                           TryCreateCompoundFieldMatch(ref ctx, out exec.StrategyGateReason): // no order by -> bitmap is more efficient 
             {
                 bool cfEffective = CompoundFieldCostEffective(ref ctx, out long cfEntriesToScan, out long cfBitmapCost, out var cfReason);
                 exec.StrategyGateReason = forced is not null ? "forced via $rvn_corax_strategy" : cfReason; 
