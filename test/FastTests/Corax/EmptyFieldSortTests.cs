@@ -125,6 +125,16 @@ public class EmptyFieldSortTests : RavenTestBase
         Assert.Equal(Enumerable.Range(0, 30), await RanksOrderedBy(options, $"Tag, {unknownField}, Rank as long"));
     }
 
+    [RavenTheory(RavenTestCategory.Corax | RavenTestCategory.Querying)]
+    [RavenData("Attribute_unknown", SearchEngineMode = RavenSearchEngineMode.Corax)]
+    [RavenData("Attribute_unknown as long", SearchEngineMode = RavenSearchEngineMode.Corax)]
+    [RavenData("Attribute_unknown as double", SearchEngineMode = RavenSearchEngineMode.Corax)]
+    [RavenData("Attribute_unknown as alphanumeric", SearchEngineMode = RavenSearchEngineMode.Corax)]
+    public async Task MultiKeySort_LeadingFieldNoDocumentHas_FallsBackToTieBreak(Options options, string unknownField)
+    {
+        Assert.Equal(Enumerable.Range(0, 30), await RanksOrderedBy(options, $"{unknownField}, Rank as long"));
+    }
+
     private async Task<IEnumerable<int>> RanksOrderedBy(Options options, string orderBy)
     {
         using var store = GetDocumentStore(options);

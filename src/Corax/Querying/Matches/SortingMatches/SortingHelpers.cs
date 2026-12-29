@@ -6,6 +6,7 @@ using Corax.Querying.Matches.Meta;
 using Sparrow;
 using Sparrow.Server;
 using Sparrow.Server.Utils;
+using Voron.Data.Lookups;
 
 namespace Corax.Querying.Matches.SortingMatches;
 
@@ -63,8 +64,16 @@ internal static class SortingHelpers
     /// we need to rewrite them and put them inside a specific "bucket". Since we do not want to compare literals all the time, we will replace them with an UnmanagedSpan where the address is a null pointer.
     /// </summary>
     public const long MissingTermId = long.MinValue;
-    
-    
+
+    /// <summary>A field without any term in the index has no lookup: every entry has the missing value.</summary>
+    public static void GetForOrMissing(Lookup<Int64LookupKey> lookup, Span<long> entries, Span<long> values, long missingValue)
+    {
+        if (lookup == null)
+            values.Fill(missingValue);
+        else
+            lookup.GetFor(entries, values, missingValue);
+    }
+
     public static void ReplaceNullAndNonExistingTermIds(Span<long> buffer, long nonExistingTermId, long nullTermId, long replaceWith)
     {
         if (nonExistingTermId == InvalidTermId && nullTermId == InvalidTermId)
