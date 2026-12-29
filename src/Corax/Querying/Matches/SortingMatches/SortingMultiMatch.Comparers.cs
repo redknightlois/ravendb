@@ -226,13 +226,7 @@ public unsafe sealed partial class SortingMultiMatch<TInner>
             where TComparer2 : struct, IComparer<UnmanagedSpan>, IComparer<int>, IEntryComparer
             where TComparer3 : struct, IComparer<UnmanagedSpan>, IComparer<int>, IEntryComparer
         {
-            if (_lookup == null) // field does not exist, so arbitrary sort order, whatever query said goes
-            {
-                match._results.AddRange(batchResults);
-                return;
-            }
-            
-            _lookup.GetFor(batchResults, batchTermIds, SortingHelpers.MissingTermId);
+            SortingHelpers.GetForOrMissing(_lookup, batchResults, batchTermIds, SortingHelpers.MissingTermId);
             SortingHelpers.ReplaceNullAndNonExistingTermIds(batchTermIds, _nonExistingTermContainerId, _nullTermContainerId, SortingHelpers.MissingTermId);
             Container.GetAllSortedByPage(llt, batchTermIds, new Span<UnmanagedSpan>(batchTerms, batchTermIds.Length), pageLocator);
             match._token.ThrowIfCancellationRequested();
@@ -257,6 +251,9 @@ public unsafe sealed partial class SortingMultiMatch<TInner>
 
         public int Compare(int x, int y)
         {
+            if (_lookup == null) // field does not exist, so arbitrary sort order, whatever query said goes
+                return 0;
+
             return CompactKeyComparer.Compare(_resolvedTerms[x], _resolvedTerms[y], _nullResult);
         }
     }
@@ -294,13 +291,8 @@ public unsafe sealed partial class SortingMultiMatch<TInner>
             where TComparer2 : struct, IComparer<UnmanagedSpan>, IComparer<int>, IEntryComparer
             where TComparer3 : struct, IComparer<UnmanagedSpan>, IComparer<int>, IEntryComparer
         {
-            if (_lookup == null) // field does not exist, so arbitrary sort order, whatever query said goes
-            {
-                match._results.AddRange(batchResults);
-                return;
-            }
             // load terms for documents
-            _lookup.GetFor(batchResults, batchTermIds, _missingValue);
+            SortingHelpers.GetForOrMissing(_lookup, batchResults, batchTermIds, _missingValue);
 
             var heapSize = Math.Min(match._take, batchResults.Length);
             heapSize = heapSize < 0 ? batchResults.Length : heapSize;
@@ -366,14 +358,8 @@ public unsafe sealed partial class SortingMultiMatch<TInner>
             where TComparer2 : struct, IComparer<UnmanagedSpan>, IComparer<int>, IEntryComparer
             where TComparer3 : struct, IComparer<UnmanagedSpan>, IComparer<int>, IEntryComparer
         {
-            if (_lookup == null) // field does not exist, so arbitrary sort order, whatever query said goes
-            {
-                match._results.AddRange(batchResults);
-                return;
-            }
             // load terms for documents
-            
-            _lookup.GetFor(batchResults, batchTermIds, _missingValue);
+            SortingHelpers.GetForOrMissing(_lookup, batchResults, batchTermIds, _missingValue);
 
             var heapSize = Math.Min(match._take, batchResults.Length);
             heapSize = heapSize < 0 ? batchResults.Length : heapSize;
@@ -460,13 +446,7 @@ public unsafe sealed partial class SortingMultiMatch<TInner>
             where TComparer2 : struct, IComparer<UnmanagedSpan>, IComparer<int>, IEntryComparer
             where TComparer3 : struct, IComparer<UnmanagedSpan>, IComparer<int>, IEntryComparer
         {
-            if (_lookup == null) // field does not exist, so arbitrary sort order, whatever query said goes
-            {
-                match._results.AddRange(batchResults);
-                return;
-            }
-
-            _lookup.GetFor(batchResults, batchTermIds, SortingHelpers.MissingTermId);
+            SortingHelpers.GetForOrMissing(_lookup, batchResults, batchTermIds, SortingHelpers.MissingTermId);
             SortingHelpers.ReplaceNullAndNonExistingTermIds(batchTermIds, _nonExistingTermContainerId, _nullTermContainerId, SortingHelpers.MissingTermId);
             Container.GetAllSortedByPage(llt, batchTermIds, new Span<UnmanagedSpan>(batchTerms, batchTermIds.Length), pageLocator);
             var documents = MemoryMarshal.Cast<long, int>(batchTermIds)[..(batchTermIds.Length)];
