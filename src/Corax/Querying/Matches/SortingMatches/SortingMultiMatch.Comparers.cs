@@ -257,6 +257,9 @@ public unsafe sealed partial class SortingMultiMatch<TInner>
 
         public int Compare(int x, int y)
         {
+            if (_lookup == null) // field does not exist, so arbitrary sort order, whatever query said goes
+                return 0;
+
             return CompactKeyComparer.Compare(_resolvedTerms[x], _resolvedTerms[y], _nullResult);
         }
     }

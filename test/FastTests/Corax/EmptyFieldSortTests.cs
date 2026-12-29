@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using Raven.Client.Documents;
@@ -96,5 +97,45 @@ public class EmptyFieldSortTests : RavenTestBase
             .ToListAsync();
         Assert.Equal(30, byRankDesc.Count);
         Assert.Equal(Enumerable.Range(0, 30).Reverse().ToList(), byRankDesc.Select(x => x.Rank).ToList());
+    }
+
+    private class DynamicFields_Index : AbstractIndexCreationTask<Item>
+    {
+        public DynamicFields_Index()
+        {
+            Map = items => from i in items
+                select new
+                {
+                    i.Tag,
+                    i.Rank,
+                    Place = CreateSpatialField((double?)null, (double?)null),
+                    _ = CreateField("Attribute_" + i.Name, i.Rank)
+                };
+        }
+    }
+
+    [RavenTheory(RavenTestCategory.Corax | RavenTestCategory.Querying)]
+    [RavenData("Attribute_unknown", SearchEngineMode = RavenSearchEngineMode.Corax)]
+    [RavenData("Attribute_unknown as long", SearchEngineMode = RavenSearchEngineMode.Corax)]
+    [RavenData("Attribute_unknown as double", SearchEngineMode = RavenSearchEngineMode.Corax)]
+    [RavenData("Attribute_unknown as alphanumeric", SearchEngineMode = RavenSearchEngineMode.Corax)]
+    [RavenData("spatial.distance(Place, spatial.point(1, 1))", SearchEngineMode = RavenSearchEngineMode.Corax)]
+    public async Task MultiKeySort_LaterFieldNoDocumentHas_FallsBackToTieBreak(Options options, string unknownField)
+    {
+        Assert.Equal(Enumerable.Range(0, 30), await RanksOrderedBy(options, $"Tag, {unknownField}, Rank as long"));
+    }
+
+    private async Task<IEnumerable<int>> RanksOrderedBy(Options options, string orderBy)
+    {
+        using var store = GetDocumentStore(options);
+        await new DynamicFields_Index().ExecuteAsync(store);
+        Seed(store);
+        await Indexes.WaitForIndexingAsync(store);
+
+        using var session = store.OpenAsyncSession();
+        var items = await session.Advanced
+            .AsyncRawQuery<Item>($"from index 'DynamicFields/Index' order by {orderBy}")
+            .ToListAsync();
+        return items.Select(x => x.Rank);
     }
 }
