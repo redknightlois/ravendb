@@ -362,6 +362,13 @@ namespace Voron.Data.PostingLists
             }
         }
 
+        public static void Delete(LowLevelTransaction llt, in PostingListState state)
+        {
+            using var postingList = new PostingList(llt, Slices.Empty, state);
+            foreach (var page in postingList.AllPages())
+                llt.FreePage(page);
+        }
+
         public List<long> AllPages()
         {
             var result = new List<long>();

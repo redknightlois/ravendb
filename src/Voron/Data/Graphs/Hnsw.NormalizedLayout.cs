@@ -121,7 +121,19 @@ public partial class Hnsw
 
         float sumSq = TensorPrimitives.SumOfSquares(raw);
         float magnitude = MathF.Sqrt(sumSq);
-        if (magnitude > 0f)
+        float largest = 0f;
+        if (float.IsNormal(sumSq) == false)
+            largest = MathF.Abs(TensorPrimitives.MaxMagnitude(raw));
+
+        if (largest > 0f)
+        {
+            // The squares do not fit in a float, those of the numbers relative to the largest one do.
+            TensorPrimitives.Divide(raw, largest, unit);
+            magnitude = TensorPrimitives.Norm(unit);
+            TensorPrimitives.Divide(unit, magnitude, unit);
+            magnitude *= largest;
+        }
+        else if (magnitude > 0f)
             TensorPrimitives.Divide(raw, magnitude, unit);
         else
             raw.CopyTo(unit); // zero vector: preserve zeros; kernel must branch on magnitude == 0

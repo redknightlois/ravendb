@@ -59,10 +59,9 @@ public partial class Hnsw
 
         var aRef = ReadTensorVector<sbyte>(a);
         var bRef = ReadTensorVector<sbyte>(b);
-        var aMag = ReadTensorMagnitude(a);
-        var bMag = ReadTensorMagnitude(b);
 
-        return Functions.CosineDistance(aRef, aMag, bRef, bMag);
+        // The magnitudes cancel out in a cosine, and their squares may not fit in a float.
+        return Functions.CosineDistance(aRef, 1f, bRef, 1f);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
