@@ -13,6 +13,9 @@ namespace Sparrow.Server.Tensors
 {
     public static class Functions
     {
+        // An int8 product is at most 2^14 in magnitude, so the int lanes of a block of this many bytes, and their sum, stay within 2^30.
+        private const int Int8BlockSize = 1 << 16;
+
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static T CosineDistance<T>(ReadOnlySpan<T> a, ReadOnlySpan<T> b)
             where T : unmanaged, IFloatingPoint<T>, IRootFunctions<T>, INumber<T>
@@ -116,6 +119,13 @@ namespace Sparrow.Server.Tensors
                         MemoryMarshal.Cast<T, sbyte>(a), TResult.One,
                         MemoryMarshal.Cast<T, sbyte>(b), TResult.One);
                 }
+
+                if (a.Length >= Vector128<sbyte>.Count && (AdvInstructionSet.X86.IsSupportedSse || AdvInstructionSet.Arm.IsSupported))
+                {
+                    return Vectorized128.CosineSimilarityIntegers(
+                        MemoryMarshal.Cast<T, sbyte>(a), TResult.One,
+                        MemoryMarshal.Cast<T, sbyte>(b), TResult.One);
+                }
             }
 
             if (a.Length >= Vector512<T>.Count && AdvInstructionSet.IsAcceleratedVector256)
@@ -165,6 +175,13 @@ namespace Sparrow.Server.Tensors
                         MemoryMarshal.Cast<T, sbyte>(a), aMagnitude,
                         MemoryMarshal.Cast<T, sbyte>(b), bMagnitude);
                 }
+
+                if (a.Length >= Vector128<sbyte>.Count && (AdvInstructionSet.X86.IsSupportedSse || AdvInstructionSet.Arm.IsSupported))
+                {
+                    return Vectorized128.CosineSimilarityIntegers(
+                        MemoryMarshal.Cast<T, sbyte>(a), aMagnitude,
+                        MemoryMarshal.Cast<T, sbyte>(b), bMagnitude);
+                }
             }
 
             if (a.Length >= Vector512<T>.Count && AdvInstructionSet.IsAcceleratedVector256)
@@ -200,18 +217,64 @@ namespace Sparrow.Server.Tensors
             where T : unmanaged, IRootFunctions<T>, INumber<T>
             where TResult : unmanaged, IFloatingPoint<TResult>, IRootFunctions<TResult>, INumber<TResult>
         {
-            if (Sse2.IsSupported)
-                return Vectorized256.CosineSimilarityNormalizeSse<T, TResult>(ab, a2, b2);
-
-            if (AdvInstructionSet.Arm.IsSupported)
-                return Vectorized128.CosineSimilarityNormalizeNeon<T, TResult>(ab, a2, b2);
-
-            // Fallback to the serial implementation if SIMD is not supported
             return Serial.CosineSimilarityNormalize<T, TResult>(ab, a2, b2);
         }
 
         public static class Serial
         {
+            public static long HammingBitDistance(ReadOnlySpan<byte> xAsByte, ReadOnlySpan<byte> yAsByte)
+            {
+                ref byte xRef = ref MemoryMarshal.GetReference(xAsByte);
+                ref byte yRef = ref MemoryMarshal.GetReference(yAsByte);
+
+                const int Word = sizeof(ulong);
+                const int N = Word * 3;
+
+                ulong count1 = 0;
+                ulong count2 = 0;
+                ulong count3 = 0;
+
+                int offset = 0;
+                int length = xAsByte.Length;
+
+                while (offset + N <= length)
+                {
+                    int byteOffset = offset;
+                    ulong xBits1 = Unsafe.ReadUnaligned<ulong>(ref Unsafe.AddByteOffset(ref xRef, byteOffset));
+                    ulong yBits1 = Unsafe.ReadUnaligned<ulong>(ref Unsafe.AddByteOffset(ref yRef, byteOffset));
+                    count1 += ulong.PopCount(xBits1 ^ yBits1);
+
+                    byteOffset = (offset + Word);
+                    ulong xBits2 = Unsafe.ReadUnaligned<ulong>(ref Unsafe.AddByteOffset(ref xRef, byteOffset));
+                    ulong yBits2 = Unsafe.ReadUnaligned<ulong>(ref Unsafe.AddByteOffset(ref yRef, byteOffset));
+                    count2 += ulong.PopCount(xBits2 ^ yBits2);
+
+                    byteOffset = (offset + 2 * Word);
+                    ulong xBits3 = Unsafe.ReadUnaligned<ulong>(ref Unsafe.AddByteOffset(ref xRef, byteOffset));
+                    ulong yBits3 = Unsafe.ReadUnaligned<ulong>(ref Unsafe.AddByteOffset(ref yRef, byteOffset));
+                    count3 += ulong.PopCount(xBits3 ^ yBits3);
+
+                    offset += N;
+                }
+
+                ulong count = count1 + count2 + count3;
+
+                for (; offset + Word <= length; offset += Word)
+                {
+                    ulong xBits = Unsafe.ReadUnaligned<ulong>(ref Unsafe.AddByteOffset(ref xRef, offset));
+                    ulong yBits = Unsafe.ReadUnaligned<ulong>(ref Unsafe.AddByteOffset(ref yRef, offset));
+                    count += ulong.PopCount(xBits ^ yBits);
+                }
+
+                for (int i = offset; i < length; i++)
+                {
+                    var xor = Unsafe.Add(ref xRef, i) ^ Unsafe.Add(ref yRef, i);
+                    count += (ulong)int.PopCount(xor);
+                }
+
+                return (long)count;
+            }
+
             [MethodImpl(MethodImplOptions.AggressiveOptimization | MethodImplOptions.AggressiveInlining)]
             internal static TResult CosineSimilarityNormalize<T, TResult>(T ab, T a2, T b2)
                 where T : unmanaged, IRootFunctions<T>, INumber<T>
@@ -417,38 +480,7 @@ namespace Sparrow.Server.Tensors
                 if (ab == 0)
                     return 0; // Orthogonal or one zero: distance = 1, similarity 0
 
-                // Normalization
-                // Create a 128-bit vector with a2 in the high lane and b2 in the low lane.
-                // Note: _mm_set_pd(a2, b2) in C sets lane1=a2 and lane0=b2.
-                // In .NET, Vector128.Create(x, y) sets lane0 = x and lane1 = y.
-                // So we swap the order.
-                var squares = Vector128.Create((double)b2, (double)a2);
-
-                // Compute approximate reciprocal square root (single precision).
-                var rsqrts = Sse2.ConvertToVector128Double(
-                    Sse.ReciprocalSqrt(
-                        Sse2.ConvertToVector128Single(squares))
-                );
-
-                // Newton-Raphson iteration for reciprocal square root:
-                // https://en.wikipedia.org/wiki/Newton%27s_method
-                rsqrts = Sse2.Add(
-                    Sse2.Multiply(Vector128.Create(1.5d), rsqrts),
-                    Sse2.Multiply(
-                        Sse2.Multiply(
-                            Sse2.Multiply(squares, Vector128.Create(-0.5d)),
-                            rsqrts),
-                        Sse2.Multiply(rsqrts, rsqrts)
-                    )
-                );
-
-                // Extract the results.
-                // According to our lane ordering:
-                //   - Lane 0 contains b2 reciprocal.
-                //   - Lane 1 contains a2 reciprocal.
-                double b2Reciprocal = rsqrts.ToScalar(); // lane 0
-                double a2Reciprocal = Sse2.UnpackHigh(rsqrts, rsqrts).ToScalar(); // lane 1
-                return  ab * a2Reciprocal * b2Reciprocal;
+                return CosineSimilarityNormalize<float, double>(ab, a2, b2);
             }
 
             /// <summary>
@@ -621,24 +653,7 @@ namespace Sparrow.Server.Tensors
                 if (ab == 0)
                     return 0; // Orthogonal or one zero: distance = 1, similarity 0
 
-                // Create vector with the squared magnitudes
-                var squares = Vector64.Create(float.CreateTruncating(b2), float.CreateTruncating(a2));
-
-                // Compute reciprocal square root approximation
-                Vector64<float> rsqrts = AdvSimd.ReciprocalSquareRootEstimate(squares);
-
-                // Perform two rounds of Newton-Raphson refinement for better accuracy
-                // Formula: rsqrt_new = rsqrt * (1.5 - 0.5 * x * rsqrt^2)
-                // Which can be rewritten as: rsqrt * vrsqrts(x * rsqrt, rsqrt)
-                rsqrts = AdvSimd.Multiply(rsqrts, AdvSimd.ReciprocalSquareRootStep(AdvSimd.Multiply(squares, rsqrts), rsqrts));
-                rsqrts = AdvSimd.Multiply(rsqrts, AdvSimd.ReciprocalSquareRootStep(AdvSimd.Multiply(squares, rsqrts), rsqrts));
-
-                // Extract the refined reciprocal square roots
-                float rsqrtA = rsqrts.GetElement(0);
-                float rsqrtB = rsqrts.GetElement(1);
-
-                // Compute the cosine similarity
-                return ab * rsqrtA * rsqrtB;
+                return CosineSimilarityNormalize<float, double>(ab, a2, b2);
             }
 
 
@@ -697,38 +712,7 @@ namespace Sparrow.Server.Tensors
                 if (ab == 0)
                     return 0; // Orthogonal or one zero: distance = 1, similarity 0
 
-                // Normalization
-                // Create a 128-bit vector with a2 in the high lane and b2 in the low lane.
-                // Note: _mm_set_pd(a2, b2) in C sets lane1=a2 and lane0=b2.
-                // In .NET, Vector128.Create(x, y) sets lane0 = x and lane1 = y.
-                // So we swap the order.
-                var squares = Vector128.Create((double)b2, (double)a2);
-
-                // Compute approximate reciprocal square root (single precision).
-                var rsqrts = Sse2.ConvertToVector128Double(
-                    Sse.ReciprocalSqrt(
-                        Sse2.ConvertToVector128Single(squares))
-                );
-
-                // Newton-Raphson iteration for reciprocal square root:
-                // https://en.wikipedia.org/wiki/Newton%27s_method
-                rsqrts = Sse2.Add(
-                    Sse2.Multiply(Vector128.Create(1.5d), rsqrts),
-                    Sse2.Multiply(
-                        Sse2.Multiply(
-                            Sse2.Multiply(squares, Vector128.Create(-0.5d)),
-                            rsqrts),
-                        Sse2.Multiply(rsqrts, rsqrts)
-                    )
-                );
-
-                // Extract the results.
-                // According to our lane ordering:
-                //   - Lane 0 contains b2 reciprocal.
-                //   - Lane 1 contains a2 reciprocal.
-                double b2Reciprocal = rsqrts.ToScalar(); // lane 0
-                double a2Reciprocal = Sse2.UnpackHigh(rsqrts, rsqrts).ToScalar(); // lane 1
-                return ab * a2Reciprocal * b2Reciprocal;
+                return CosineSimilarityNormalize<double, double>(ab, a2, b2);
             }
 
             [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -786,24 +770,7 @@ namespace Sparrow.Server.Tensors
                 if (ab == 0)
                     return 0; // Orthogonal or one zero: distance = 1, similarity 0
 
-                // Create vector with the squared magnitudes
-                var squares = Vector64.Create(float.CreateTruncating(b2), float.CreateTruncating(a2));
-
-                // Compute reciprocal square root approximation
-                Vector64<float> rsqrts = AdvSimd.ReciprocalSquareRootEstimate(squares);
-
-                // Perform two rounds of Newton-Raphson refinement for better accuracy
-                // Formula: rsqrt_new = rsqrt * (1.5 - 0.5 * x * rsqrt^2)
-                // Which can be rewritten as: rsqrt * vrsqrts(x * rsqrt, rsqrt)
-                rsqrts = AdvSimd.Multiply(rsqrts, AdvSimd.ReciprocalSquareRootStep(AdvSimd.Multiply(squares, rsqrts), rsqrts));
-                rsqrts = AdvSimd.Multiply(rsqrts, AdvSimd.ReciprocalSquareRootStep(AdvSimd.Multiply(squares, rsqrts), rsqrts));
-
-                // Extract the refined reciprocal square roots
-                float rsqrtA = rsqrts.GetElement(0);
-                float rsqrtB = rsqrts.GetElement(1);
-
-                // Compute the cosine similarity
-                return ab * rsqrtA * rsqrtB;
+                return CosineSimilarityNormalize<double, double>(ab, a2, b2);
             }
 
 
@@ -938,49 +905,42 @@ namespace Sparrow.Server.Tensors
                 if (Avx512BW.IsSupported == false || Avx512F.IsSupported == false)
                     throw new NotSupportedException("This method should not be called on the current architecture");
 
-                // 1) 512-bit accumulators for ab, a2, b2
-                var abVec = Vector512<int>.Zero;
-                var a2Vec = Vector512<int>.Zero;
-                var b2Vec = Vector512<int>.Zero;
-
-                int i = a.Length;
-
                 ref sbyte aRef = ref MemoryMarshal.GetReference(a);
                 ref sbyte bRef = ref MemoryMarshal.GetReference(b);
 
-            Loop:
+                long ab = 0, a2 = 0, b2 = 0;
+                int i = 0;
+                while (i + Vector256<sbyte>.Count <= a.Length)
+                {
+                    // 1) 512-bit accumulators for ab, a2, b2
+                    var abVec = Vector512<int>.Zero;
+                    var a2Vec = Vector512<int>.Zero;
+                    var b2Vec = Vector512<int>.Zero;
 
-                // 2) load full 32-byte block
-                Vector512<short> aVec = Avx512BW.ConvertToVector512Int16(Vector256.LoadUnsafe(ref aRef));
-                Vector512<short> bVec = Avx512BW.ConvertToVector512Int16(Vector256.LoadUnsafe(ref bRef));
+                    for (int end = Math.Min(i + Int8BlockSize, a.Length - Vector256<sbyte>.Count + 1); i < end; i += Vector256<sbyte>.Count)
+                    {
+                        // 2) load full 32-byte block
+                        Vector512<short> aVec = Avx512BW.ConvertToVector512Int16(Vector256.LoadUnsafe(ref aRef, (nuint)i));
+                        Vector512<short> bVec = Avx512BW.ConvertToVector512Int16(Vector256.LoadUnsafe(ref bRef, (nuint)i));
 
-                // 3) multiply-add pairs: i16×i16→i32
-                abVec = Avx512F.Add(abVec, Avx512BW.MultiplyAddAdjacent(aVec, bVec));
-                a2Vec = Avx512F.Add(a2Vec, Avx512BW.MultiplyAddAdjacent(aVec, aVec));
-                b2Vec = Avx512F.Add(b2Vec, Avx512BW.MultiplyAddAdjacent(bVec, bVec));
+                        // 3) multiply-add pairs: i16×i16→i32
+                        abVec = Avx512F.Add(abVec, Avx512BW.MultiplyAddAdjacent(aVec, bVec));
+                        a2Vec = Avx512F.Add(a2Vec, Avx512BW.MultiplyAddAdjacent(aVec, aVec));
+                        b2Vec = Avx512F.Add(b2Vec, Avx512BW.MultiplyAddAdjacent(bVec, bVec));
+                    }
 
-                i -= Vector256<sbyte>.Count;
-                aRef = ref Unsafe.Add(ref aRef, Vector256<sbyte>.Count);
-                bRef = ref Unsafe.Add(ref bRef, Vector256<sbyte>.Count);
-
-                if (i >= Vector256<sbyte>.Count)
-                    goto Loop;
-
-                // 4) horizontal reductions
-                int ab = Vector512.Sum(abVec);
-                int a2 = Vector512.Sum(a2Vec);
-                int b2 = Vector512.Sum(b2Vec);
+                    // 4) horizontal reductions
+                    ab += Vector512.Sum(abVec);
+                    a2 += Vector512.Sum(a2Vec);
+                    b2 += Vector512.Sum(b2Vec);
+                }
 
                 // Tail loop for remaining elements
-                while (i > 0)
+                for (; i < a.Length; i++)
                 {
-                    ab += aRef * bRef;
-                    a2 += aRef * aRef;
-                    b2 += bRef * bRef;
-
-                    i--;
-                    aRef = ref Unsafe.Add(ref aRef, 1);
-                    bRef = ref Unsafe.Add(ref bRef, 1);
+                    ab += a[i] * b[i];
+                    a2 += a[i] * a[i];
+                    b2 += b[i] * b[i];
                 }
 
                 // Special cases
@@ -1037,44 +997,39 @@ namespace Sparrow.Server.Tensors
                 if (Dp.IsSupported == false)
                     throw new NotSupportedException("This method should not be called on the current architecture");
 
-                Vector128<int> abVec = Vector128<int>.Zero;
-                Vector128<int> a2Vec = Vector128<int>.Zero;
-                Vector128<int> b2Vec = Vector128<int>.Zero;
-
-                int i = a.Length;
-
                 ref sbyte aRef = ref MemoryMarshal.GetReference(a);
                 ref sbyte bRef = ref MemoryMarshal.GetReference(b);
-                
-                Loop:
-                
-                // Load 16 signed-bytes from each span
-                Vector128<sbyte> aVec = Vector128.LoadUnsafe(ref aRef);
-                Vector128<sbyte> bVec = Vector128.LoadUnsafe(ref bRef);
 
-                // 4 × dot-product accumulating per 4 lanes
-                abVec = Dp.DotProduct(abVec, aVec, bVec);
-                a2Vec = Dp.DotProduct(a2Vec, aVec, aVec);
-                b2Vec = Dp.DotProduct(b2Vec, bVec, bVec);
-
-                i -= Vector128<sbyte>.Count;
-                aRef = ref Unsafe.Add(ref aRef, Vector128<sbyte>.Count);
-                bRef = ref Unsafe.Add(ref bRef, Vector128<sbyte>.Count);
-                if (i >= Vector128<sbyte>.Count)
-                    goto Loop;
-
-                int ab = Vector128.Sum(abVec);
-                int a2 = Vector128.Sum(a2Vec);
-                int b2 = Vector128.Sum(b2Vec);
-                while (i > 0)
+                long ab = 0, a2 = 0, b2 = 0;
+                int i = 0;
+                while (i + Vector128<sbyte>.Count <= a.Length)
                 {
-                    ab += aRef * bRef;
-                    a2 += aRef * aRef;
-                    b2 += bRef * bRef;
+                    Vector128<int> abVec = Vector128<int>.Zero;
+                    Vector128<int> a2Vec = Vector128<int>.Zero;
+                    Vector128<int> b2Vec = Vector128<int>.Zero;
 
-                    i--;
-                    aRef = ref Unsafe.Add(ref aRef, 1);
-                    bRef = ref Unsafe.Add(ref bRef, 1);
+                    for (int end = Math.Min(i + Int8BlockSize, a.Length - Vector128<sbyte>.Count + 1); i < end; i += Vector128<sbyte>.Count)
+                    {
+                        // Load 16 signed-bytes from each span
+                        Vector128<sbyte> aVec = Vector128.LoadUnsafe(ref aRef, (nuint)i);
+                        Vector128<sbyte> bVec = Vector128.LoadUnsafe(ref bRef, (nuint)i);
+
+                        // 4 × dot-product accumulating per 4 lanes
+                        abVec = Dp.DotProduct(abVec, aVec, bVec);
+                        a2Vec = Dp.DotProduct(a2Vec, aVec, aVec);
+                        b2Vec = Dp.DotProduct(b2Vec, bVec, bVec);
+                    }
+
+                    ab += Vector128.Sum(abVec);
+                    a2 += Vector128.Sum(a2Vec);
+                    b2 += Vector128.Sum(b2Vec);
+                }
+
+                for (; i < a.Length; i++)
+                {
+                    ab += a[i] * b[i];
+                    a2 += a[i] * a[i];
+                    b2 += b[i] * b[i];
                 }
 
                 // Special cases
@@ -1090,28 +1045,119 @@ namespace Sparrow.Server.Tensors
                 return CosineSimilarityNormalize<TResult, TResult>(fab, fa2, fb2);
             }
             
-            [MethodImpl(MethodImplOptions.AggressiveOptimization | MethodImplOptions.AggressiveInlining)]
-            internal static TResult CosineSimilarityNormalizeNeon<T, TResult>(T ab, T a2, T b2)
-                where T : unmanaged, IRootFunctions<T>, INumber<T>
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            internal static TResult CosineSimilarityIntegers<TResult>(ReadOnlySpan<sbyte> a, TResult aMagnitude, ReadOnlySpan<sbyte> b, TResult bMagnitude)
                 where TResult : unmanaged, IFloatingPoint<TResult>, IRootFunctions<TResult>, INumber<TResult>
             {
-                // Create vector with the squared magnitudes
-                var squares = Vector64.Create(float.CreateTruncating(b2), float.CreateTruncating(a2));
+                if (Sse2.IsSupported == false && AdvSimd.IsSupported == false)
+                    throw new NotSupportedException("This method should not be called on the current architecture");
 
-                // Compute reciprocal square root approximation
-                Vector64<float> rsqrts = AdvSimd.ReciprocalSquareRootEstimate(squares);
+                ref sbyte aRef = ref MemoryMarshal.GetReference(a);
+                ref sbyte bRef = ref MemoryMarshal.GetReference(b);
 
-                // Perform two rounds of Newton-Raphson refinement for better accuracy
-                // Formula: rsqrt_new = rsqrt * (1.5 - 0.5 * x * rsqrt^2)
-                // Which can be rewritten as: rsqrt * vrsqrts(x * rsqrt, rsqrt)
-                rsqrts = AdvSimd.Multiply(rsqrts, AdvSimd.ReciprocalSquareRootStep(AdvSimd.Multiply(squares, rsqrts), rsqrts));
-                rsqrts = AdvSimd.Multiply(rsqrts, AdvSimd.ReciprocalSquareRootStep(AdvSimd.Multiply(squares, rsqrts), rsqrts));
+                long ab = 0, a2 = 0, b2 = 0;
+                int i = 0;
+                while (i + Vector128<sbyte>.Count <= a.Length)
+                {
+                    Vector128<int> abVec = default, a2Vec = default, b2Vec = default;
+                    for (int end = Math.Min(i + Int8BlockSize, a.Length - Vector128<sbyte>.Count + 1); i < end; i += Vector128<sbyte>.Count)
+                    {
+                        var (aLo, aHi) = Vector128.Widen(Vector128.LoadUnsafe(ref aRef, (nuint)i));
+                        var (bLo, bHi) = Vector128.Widen(Vector128.LoadUnsafe(ref bRef, (nuint)i));
+                        abVec += MultiplyAddAdjacent(aLo, bLo) + MultiplyAddAdjacent(aHi, bHi);
+                        a2Vec += MultiplyAddAdjacent(aLo, aLo) + MultiplyAddAdjacent(aHi, aHi);
+                        b2Vec += MultiplyAddAdjacent(bLo, bLo) + MultiplyAddAdjacent(bHi, bHi);
+                    }
 
-                // Extract the refined reciprocal square roots
-                float a2Reciprocal = rsqrts.GetElement(0);
-                float b2Reciprocal = rsqrts.GetElement(1);
+                    ab += Vector128.Sum(abVec);
+                    a2 += Vector128.Sum(a2Vec);
+                    b2 += Vector128.Sum(b2Vec);
+                }
 
-                return TResult.CreateTruncating(float.CreateTruncating(ab) * a2Reciprocal * b2Reciprocal);
+                for (; i < a.Length; i++)
+                {
+                    ab += a[i] * b[i];
+                    a2 += a[i] * a[i];
+                    b2 += b[i] * b[i];
+                }
+
+                if (a2 == 0 && b2 == 0)
+                    return TResult.CreateTruncating(double.NaN); // Both zero vectors: nan
+                if (ab == 0)
+                    return TResult.Zero; // Orthogonal or one zero: distance = 1, similarity 0
+
+                TResult fab = TResult.CreateTruncating(ab) * aMagnitude * bMagnitude;
+                TResult fa2 = TResult.CreateTruncating(a2) * aMagnitude * aMagnitude;
+                TResult fb2 = TResult.CreateTruncating(b2) * bMagnitude * bMagnitude;
+                return CosineSimilarityNormalize<TResult, TResult>(fab, fa2, fb2);
+
+                [MethodImpl(MethodImplOptions.AggressiveInlining)]
+                static Vector128<int> MultiplyAddAdjacent(Vector128<short> left, Vector128<short> right) =>
+                    Sse2.IsSupported
+                        ? Sse2.MultiplyAddAdjacent(left, right)
+                        : AdvSimd.MultiplyWideningUpperAndAdd(AdvSimd.MultiplyWideningLower(left.GetLower(), right.GetLower()), left, right);
+            }
+
+            internal static long HammingBitDistanceAdvSimd(ReadOnlySpan<byte> x, ReadOnlySpan<byte> y)
+            {
+                if (AdvSimd.IsSupported == false)
+                    throw new NotSupportedException("This method should not be called on the current architecture");
+
+                ref byte xRef = ref MemoryMarshal.GetReference(x);
+                ref byte yRef = ref MemoryMarshal.GetReference(y);
+
+                // A step adds at most 128 to a uint lane, so no span overflows it.
+                // PERF: Four blocks per step keep the adds independent.
+                const int Block = 16;
+                Vector128<uint> counts = default;
+                int i = 0;
+                for (; i + 4 * Block <= x.Length; i += 4 * Block)
+                {
+                    var c0 = AdvSimd.PopCount(Vector128.LoadUnsafe(ref xRef, (nuint)i) ^ Vector128.LoadUnsafe(ref yRef, (nuint)i));
+                    var c1 = AdvSimd.PopCount(Vector128.LoadUnsafe(ref xRef, (nuint)(i + Block)) ^ Vector128.LoadUnsafe(ref yRef, (nuint)(i + Block)));
+                    var c2 = AdvSimd.PopCount(Vector128.LoadUnsafe(ref xRef, (nuint)(i + 2 * Block)) ^ Vector128.LoadUnsafe(ref yRef, (nuint)(i + 2 * Block)));
+                    var c3 = AdvSimd.PopCount(Vector128.LoadUnsafe(ref xRef, (nuint)(i + 3 * Block)) ^ Vector128.LoadUnsafe(ref yRef, (nuint)(i + 3 * Block)));
+                    counts = AdvSimd.AddPairwiseWideningAndAdd(counts, AdvSimd.AddPairwiseWidening((c0 + c1) + (c2 + c3)));
+                }
+
+                for (; i + Block <= x.Length; i += Block)
+                {
+                    var bits = Vector128.LoadUnsafe(ref xRef, (nuint)i) ^ Vector128.LoadUnsafe(ref yRef, (nuint)i);
+                    counts = AdvSimd.AddPairwiseWideningAndAdd(counts, AdvSimd.AddPairwiseWidening(AdvSimd.PopCount(bits)));
+                }
+
+                return (long)Vector128.Sum(AdvSimd.AddPairwiseWidening(counts)) + Serial.HammingBitDistance(x[i..], y[i..]);
+            }
+
+            internal static unsafe long HammingBitDistanceSve(ReadOnlySpan<byte> x, ReadOnlySpan<byte> y)
+            {
+                if (Sve.IsSupported == false)
+                    throw new NotSupportedException("This method should not be called on the current architecture");
+
+                // SVE counts the bits of whole 64-bit lanes, so the counts add without widening.
+                // PERF: Four accumulators keep the adds independent.
+                int n = Vector<byte>.Count;
+                Vector<ulong> c0 = default, c1 = default, c2 = default, c3 = default;
+                int i = 0;
+                fixed (byte* xPtr = x, yPtr = y)
+                {
+                    for (; i + 4 * n <= x.Length; i += 4 * n)
+                    {
+                        c0 += Sve.PopCount(Vector.AsVectorUInt64(Vector.Load(xPtr + i) ^ Vector.Load(yPtr + i)));
+                        c1 += Sve.PopCount(Vector.AsVectorUInt64(Vector.Load(xPtr + i + n) ^ Vector.Load(yPtr + i + n)));
+                        c2 += Sve.PopCount(Vector.AsVectorUInt64(Vector.Load(xPtr + i + 2 * n) ^ Vector.Load(yPtr + i + 2 * n)));
+                        c3 += Sve.PopCount(Vector.AsVectorUInt64(Vector.Load(xPtr + i + 3 * n) ^ Vector.Load(yPtr + i + 3 * n)));
+                    }
+
+                    // The predicated loads read zeros past the end of the spans.
+                    for (; i < x.Length; i += n)
+                    {
+                        var active = Sve.CreateWhileLessThanMask8Bit(i, x.Length);
+                        c0 += Sve.PopCount(Vector.AsVectorUInt64(Sve.LoadVector(active, xPtr + i) ^ Sve.LoadVector(active, yPtr + i)));
+                    }
+                }
+
+                return (long)Vector.Sum((c0 + c1) + (c2 + c3));
             }
 
             internal static long DotProductNibblesSve(ReadOnlySpan<byte> nibbles, ReadOnlySpan<short> even, ReadOnlySpan<short> odd)
@@ -1186,44 +1232,27 @@ namespace Sparrow.Server.Tensors
 
         public static class Vectorized256
         {
-
-            [MethodImpl(MethodImplOptions.AggressiveOptimization | MethodImplOptions.AggressiveInlining)]
-            internal static TResult CosineSimilarityNormalizeSse<T, TResult>(T ab, T a2, T b2)
-                where T : unmanaged, IRootFunctions<T>, INumber<T>
-                where TResult : unmanaged, IFloatingPoint<TResult>, IRootFunctions<TResult>, INumber<TResult>
+            internal static long HammingBitDistanceAvx2(ReadOnlySpan<byte> x, ReadOnlySpan<byte> y)
             {
-                // Create a 128-bit vector with a2 in the high lane and b2 in the low lane.
-                // Note: _mm_set_pd(a2, b2) in C sets lane1=a2 and lane0=b2.
-                // In .NET, Vector128.Create(x, y) sets lane0 = x and lane1 = y.
-                // So we swap the order.
-                var squares = Vector128.Create(double.CreateTruncating(b2), double.CreateTruncating(a2));
+                if (Avx2.IsSupported == false)
+                    throw new NotSupportedException("This method should not be called on the current architecture");
 
-                // Compute approximate reciprocal square root (single precision).
-                var rsqrts = Sse2.ConvertToVector128Double(
-                    Sse.ReciprocalSqrt(
-                        Sse2.ConvertToVector128Single(squares))
-                );
+                ref byte xRef = ref MemoryMarshal.GetReference(x);
+                ref byte yRef = ref MemoryMarshal.GetReference(y);
 
-                // Newton-Raphson iteration for reciprocal square root:
-                // https://en.wikipedia.org/wiki/Newton%27s_method
-                rsqrts = Sse2.Add(
-                    Sse2.Multiply(Vector128.Create(1.5d), rsqrts),
-                    Sse2.Multiply(
-                        Sse2.Multiply(
-                            Sse2.Multiply(squares, Vector128.Create(-0.5d)),
-                            rsqrts),
-                        Sse2.Multiply(rsqrts, rsqrts)
-                    )
-                );
+                // Muła, Kurz and Lemire, "Faster Population Counts Using AVX2 Instructions": a shuffle looks up the bit count of each nibble and a sum of absolute differences folds the bytes into longs.
+                var nibbleCounts = Vector256.Create((byte)0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4, 0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4);
+                var lowNibble = Vector256.Create((byte)15);
+                Vector256<ulong> counts = default;
+                int i = 0;
+                for (; i + Vector256<byte>.Count <= x.Length; i += Vector256<byte>.Count)
+                {
+                    var bits = Vector256.LoadUnsafe(ref xRef, (nuint)i) ^ Vector256.LoadUnsafe(ref yRef, (nuint)i);
+                    var bytes = Avx2.Shuffle(nibbleCounts, bits & lowNibble) + Avx2.Shuffle(nibbleCounts, Vector256.ShiftRightLogical(bits.AsUInt16(), 4).AsByte() & lowNibble);
+                    counts += Avx2.SumAbsoluteDifferences(bytes, Vector256<byte>.Zero).AsUInt64();
+                }
 
-                // Extract the results.
-                // According to our lane ordering:
-                //   - Lane 0 contains b2 reciprocal.
-                //   - Lane 1 contains a2 reciprocal.
-                double b2Reciprocal = rsqrts.ToScalar(); // lane 0
-                double a2Reciprocal = Sse2.UnpackHigh(rsqrts, rsqrts).ToScalar(); // lane 1
-
-                return TResult.CreateTruncating(double.CreateTruncating(ab) * a2Reciprocal * b2Reciprocal);
+                return (long)Vector256.Sum(counts) + Serial.HammingBitDistance(x[i..], y[i..]);
             }
 
             [MethodImpl(MethodImplOptions.AggressiveOptimization | MethodImplOptions.AggressiveInlining)]
@@ -1288,63 +1317,56 @@ namespace Sparrow.Server.Tensors
                 if (Avx2.IsSupported == false)
                     throw new NotSupportedException("This method should not be called on the current architecture");
 
-                //  Prepare six 256-bit accumulators: low/high lanes for ab, a2, b2
-                Vector256<int> abLo = Vector256<int>.Zero, abHi = Vector256<int>.Zero;
-                Vector256<int> a2Lo = Vector256<int>.Zero, a2Hi = Vector256<int>.Zero;
-                Vector256<int> b2Lo = Vector256<int>.Zero, b2Hi = Vector256<int>.Zero;
-
-                int i = a.Length;
-
                 ref sbyte aRef = ref MemoryMarshal.GetReference(a);
                 ref sbyte bRef = ref MemoryMarshal.GetReference(b);
 
-                Loop:
-                // Load 32 signed-bytes from each span
-                Vector256<sbyte> aVec = Vector256.LoadUnsafe(ref aRef);
-                Vector256<sbyte> bVec = Vector256.LoadUnsafe(ref bRef);
+                long ab = 0, a2 = 0, b2 = 0;
+                int i = 0;
+                while (i + Vector256<sbyte>.Count <= a.Length)
+                {
+                    //  Prepare six 256-bit accumulators: low/high lanes for ab, a2, b2
+                    Vector256<int> abLo = Vector256<int>.Zero, abHi = Vector256<int>.Zero;
+                    Vector256<int> a2Lo = Vector256<int>.Zero, a2Hi = Vector256<int>.Zero;
+                    Vector256<int> b2Lo = Vector256<int>.Zero, b2Hi = Vector256<int>.Zero;
 
-                // Unpack signed‐byte → signed‐short for low/high 128‐bit lanes
-                Vector256<short> aVecLo = Avx2.ConvertToVector256Int16(aVec.GetLower());
-                Vector256<short> aVecHi = Avx2.ConvertToVector256Int16(aVec.GetUpper());
-                Vector256<short> bVecLo = Avx2.ConvertToVector256Int16(bVec.GetLower());
-                Vector256<short> bVecHi = Avx2.ConvertToVector256Int16(bVec.GetUpper());
+                    for (int end = Math.Min(i + Int8BlockSize, a.Length - Vector256<sbyte>.Count + 1); i < end; i += Vector256<sbyte>.Count)
+                    {
+                        // Load 32 signed-bytes from each span
+                        Vector256<sbyte> aVec = Vector256.LoadUnsafe(ref aRef, (nuint)i);
+                        Vector256<sbyte> bVec = Vector256.LoadUnsafe(ref bRef, (nuint)i);
 
-                // Multiply‐add adjacent pairs: produces four i32 results per 128‐bit lane
+                        // Unpack signed‐byte → signed‐short for low/high 128‐bit lanes
+                        Vector256<short> aVecLo = Avx2.ConvertToVector256Int16(aVec.GetLower());
+                        Vector256<short> aVecHi = Avx2.ConvertToVector256Int16(aVec.GetUpper());
+                        Vector256<short> bVecLo = Avx2.ConvertToVector256Int16(bVec.GetLower());
+                        Vector256<short> bVecHi = Avx2.ConvertToVector256Int16(bVec.GetUpper());
 
-                // Perform i16×i16→i32 multiply-add on adjacent pairs:
-                //    - ab += a * b
-                //    - a2 += a * a
-                //    - b2 += b * b
-                abLo = Avx2.Add(abLo, Avx2.MultiplyAddAdjacent(aVecLo, bVecLo));
-                abHi = Avx2.Add(abHi, Avx2.MultiplyAddAdjacent(aVecHi, bVecHi));
+                        // Perform i16×i16→i32 multiply-add on adjacent pairs:
+                        //    - ab += a * b
+                        //    - a2 += a * a
+                        //    - b2 += b * b
+                        abLo = Avx2.Add(abLo, Avx2.MultiplyAddAdjacent(aVecLo, bVecLo));
+                        abHi = Avx2.Add(abHi, Avx2.MultiplyAddAdjacent(aVecHi, bVecHi));
 
-                a2Lo = Avx2.Add(a2Lo, Avx2.MultiplyAddAdjacent(aVecLo, aVecLo));
-                a2Hi = Avx2.Add(a2Hi, Avx2.MultiplyAddAdjacent(aVecHi, aVecHi));
+                        a2Lo = Avx2.Add(a2Lo, Avx2.MultiplyAddAdjacent(aVecLo, aVecLo));
+                        a2Hi = Avx2.Add(a2Hi, Avx2.MultiplyAddAdjacent(aVecHi, aVecHi));
 
-                b2Lo = Avx2.Add(b2Lo, Avx2.MultiplyAddAdjacent(bVecLo, bVecLo));
-                b2Hi = Avx2.Add(b2Hi, Avx2.MultiplyAddAdjacent(bVecHi, bVecHi));
+                        b2Lo = Avx2.Add(b2Lo, Avx2.MultiplyAddAdjacent(bVecLo, bVecLo));
+                        b2Hi = Avx2.Add(b2Hi, Avx2.MultiplyAddAdjacent(bVecHi, bVecHi));
+                    }
 
-                i -= Vector256<sbyte>.Count;
-                aRef = ref Unsafe.Add(ref aRef, Vector256<sbyte>.Count);
-                bRef = ref Unsafe.Add(ref bRef, Vector256<sbyte>.Count);
-                if (i >= Vector256<sbyte>.Count)
-                    goto Loop;
-
-                // Horizontal reduction across the two 128‐bit halves
-                int ab = Vector256.Sum(Avx2.Add(abLo, abHi));
-                int a2 = Vector256.Sum(Avx2.Add(a2Lo, a2Hi));
-                int b2 = Vector256.Sum(Avx2.Add(b2Lo, b2Hi));
+                    // Horizontal reduction across the two 128‐bit halves
+                    ab += Vector256.Sum(Avx2.Add(abLo, abHi));
+                    a2 += Vector256.Sum(Avx2.Add(a2Lo, a2Hi));
+                    b2 += Vector256.Sum(Avx2.Add(b2Lo, b2Hi));
+                }
 
                 // Tail loop for remaining elements
-                while (i > 0)
+                for (; i < a.Length; i++)
                 {
-                    ab += aRef * bRef;
-                    a2 += aRef * aRef;
-                    b2 += bRef * bRef;
-
-                    i--;
-                    aRef = ref Unsafe.Add(ref aRef, 1);
-                    bRef = ref Unsafe.Add(ref bRef, 1);
+                    ab += a[i] * b[i];
+                    a2 += a[i] * a[i];
+                    b2 += b[i] * b[i];
                 }
 
                 // Special cases
@@ -1491,49 +1513,14 @@ namespace Sparrow.Server.Tensors
             var xAsByte = MemoryMarshal.Cast<T, byte>(x);
             var yAsByte = MemoryMarshal.Cast<T, byte>(y);
 
-            ref byte xRef = ref MemoryMarshal.GetReference(xAsByte);
-            ref byte yRef = ref MemoryMarshal.GetReference(yAsByte);
-
-            const int Word = sizeof(ulong);
-            const int N = Word * 3;     
-
-            ulong count1 = 0;
-            ulong count2 = 0;
-            ulong count3 = 0;
-
-            int offset = 0;
-            int length = xAsByte.Length;
-
-            // Process all full 24-byte blocks
-            while (offset + N <= length)
-            {
-                int byteOffset = offset;
-                ulong xBits1 = Unsafe.ReadUnaligned<ulong>(ref Unsafe.AddByteOffset(ref xRef, byteOffset));
-                ulong yBits1 = Unsafe.ReadUnaligned<ulong>(ref Unsafe.AddByteOffset(ref yRef, byteOffset));
-                count1 += ulong.PopCount(xBits1 ^ yBits1);
-
-                byteOffset = (offset + Word);
-                ulong xBits2 = Unsafe.ReadUnaligned<ulong>(ref Unsafe.AddByteOffset(ref xRef, byteOffset));
-                ulong yBits2 = Unsafe.ReadUnaligned<ulong>(ref Unsafe.AddByteOffset(ref yRef, byteOffset));
-                count2 += ulong.PopCount(xBits2 ^ yBits2);
-
-                byteOffset = (offset + 2 * Word);
-                ulong xBits3 = Unsafe.ReadUnaligned<ulong>(ref Unsafe.AddByteOffset(ref xRef, byteOffset));
-                ulong yBits3 = Unsafe.ReadUnaligned<ulong>(ref Unsafe.AddByteOffset(ref yRef, byteOffset));
-                count3 += ulong.PopCount(xBits3 ^ yBits3);
-
-                offset += N;
-            }
-
-            ulong count = count1 + count2 + count3;
-
-            for (int i = offset; i < length; i++)
-            {
-                var xor = Unsafe.Add(ref xRef, i) ^ Unsafe.Add(ref yRef, i);
-                count += (ulong)int.PopCount(xor);
-            }
-
-            return (long)count;
+            // PERF: AArch64 counts bits only in vector registers, and AVX2 has no vector popcount, so it looks up the count of each nibble with a shuffle.
+            if (AdvInstructionSet.Arm.IsSupported && Sve.IsSupported)
+                return Vectorized128.HammingBitDistanceSve(xAsByte, yAsByte);
+            if (AdvInstructionSet.Arm.IsSupported)
+                return Vectorized128.HammingBitDistanceAdvSimd(xAsByte, yAsByte);
+            if (AdvInstructionSet.X86.IsSupportedAvx256)
+                return Vectorized256.HammingBitDistanceAvx2(xAsByte, yAsByte);
+            return Serial.HammingBitDistance(xAsByte, yAsByte);
         }
     }
 }
