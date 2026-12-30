@@ -18,11 +18,10 @@ public partial class Hnsw
     {
         internal const long VectorIdMask = ~0xFFF;
 
-        // Hot fields read by the search inner loop are colocated at the start of the struct so a
+        // PERF: Hot fields read by the search inner loop are colocated at the start of the struct so a
         // single cache line covers PostingListId (tombstone check), _vectorSpan (kernel input),
         // Visited (RW per candidate), and the QueryDistance memo. VectorId / NodeId follow to keep
-        // line 0 saturated; the resolve-only fields (EdgesPerLevel / EdgesIndexesPerLevel /
-        // Cached*) land on line 1.
+        // line 0 saturated; the resolve-only fields (edges and their indexes) land on line 1.
         public long PostingListId;
         internal UnmanagedSpan _vectorSpan;
         public int Visited;
@@ -35,11 +34,48 @@ public partial class Hnsw
         public long VectorId;
         public long NodeId;
 
-        public NativeList<NativeList<long>> EdgesPerLevel;
+        // Changed after the load only through the methods that mark the node as modified.
+        private NativeList<NativeList<long>> _edgesPerLevel;
         public NativeList<NativeList<int>> EdgesIndexesPerLevel;
 
         // Number of distinct nodes with a smaller id whose base-layer list holds this node.
         internal int OlderInLinks;
+
+        // Set by every change to what Encode writes: a commit writes back only the nodes that have it.
+        internal bool Modified;
+
+        public int CountOfLevels => EncodedRecord != null ? EncodedLevelCount : _edgesPerLevel.Count;
+
+        public ReadOnlySpan<long> Edges(int level)
+        {
+            Debug.Assert(EncodedRecord == null, "The edges of the node were not decoded");
+            return _edgesPerLevel[level].ToSpan();
+        }
+
+        internal ref NativeList<long> UpdateEdges(int level)
+        {
+            Modified = true;
+            return ref _edgesPerLevel[level];
+        }
+
+        // Gives the node an edge list for each level below levels. A node that gets more levels is written back.
+        internal void EnsureLevels(ByteStringContext allocator, int levels)
+        {
+            if (_edgesPerLevel.Count >= levels)
+                return;
+
+            _edgesPerLevel.SetCapacity(allocator, levels);
+            Modified = true;
+        }
+
+        // Sets the node to its stored record, without marking it as modified.
+        internal void Load(long vectorId, long postingListId, int olderInLinks, NativeList<NativeList<long>> edgesPerLevel)
+        {
+            VectorId = vectorId;
+            PostingListId = postingListId;
+            OlderInLinks = olderInLinks;
+            _edgesPerLevel = edgesPerLevel;
+        }
 
         internal void CountOlderInLink(long fromNodeId, int change)
         {
@@ -53,57 +89,11 @@ public partial class Hnsw
         // True when an edge from the node fromNodeId would be this node's only in-link from an older node.
         internal bool NeedsOlderInLinkFrom(long fromNodeId) => fromNodeId < NodeId && OlderInLinks == 0;
 
-        // When non-null, this node's edge data lives in the HnswIndexCache buffer rather than in
-        // EdgesPerLevel. Set during search-side LoadNodeIndexes when the node hits the cache and
-        // the alternative copy was elided. Indexing-side code paths never set this pointer and
-        // continue to read/write EdgesPerLevel as before.
-        internal HnswIndexCache.CachedNodeHeader* CachedHeader;
-        internal int* CachedOffsets;
-        internal long* CachedEdges;
-
         // Set when a read transaction loaded only the header of the node: the stored record, in a page of the transaction, that
-        // EdgesPerLevel is decoded from when a search first reads the edges of the node.
+        // its edges are decoded from when a search first reads them.
         internal byte* EncodedRecord;
         internal int EncodedRecordLength;
         internal int EncodedLevelCount;
-
-        // Set by every change to what Encode writes: a commit writes back only the nodes that have it.
-        internal bool Modified;
-
-        // Gives the node an edge list for each level below levels. A node that gets more levels is written back.
-        internal void EnsureLevels(ByteStringContext allocator, int levels)
-        {
-            if (EdgesPerLevel.Count >= levels)
-                return;
-
-            EdgesPerLevel.SetCapacity(allocator, levels);
-            Modified = true;
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal int GetLevelCount() => CachedHeader != null ? CachedHeader->LevelCount : EncodedRecord != null ? EncodedLevelCount : EdgesPerLevel.Count;
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal int EdgeCountAtLevel(int level)
-        {
-            Debug.Assert(EncodedRecord == null, "The edges of the node were not decoded");
-            if (CachedHeader != null)
-                return CachedOffsets[level + 1] - CachedOffsets[level];
-            return EdgesPerLevel[level].Count;
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        internal ReadOnlySpan<long> EdgesAtLevel(int level)
-        {
-            Debug.Assert(EncodedRecord == null, "The edges of the node were not decoded");
-            if (CachedHeader != null)
-            {
-                int start = CachedOffsets[level];
-                int end = CachedOffsets[level + 1];
-                return new ReadOnlySpan<long>(CachedEdges + start, end - start);
-            }
-            return EdgesPerLevel[level].ToSpan();
-        }
 
         public bool VectorLoaded => _vectorSpan.Length > 0;
 
@@ -144,13 +134,13 @@ public partial class Hnsw
 
         public Span<byte> Encode(ref ContextBoundNativeList<byte> buffer)
         {
-            int countOfLevels = EdgesPerLevel.Count;
+            int countOfLevels = _edgesPerLevel.Count;
 
             // posting list id, vector id, count of levels, older in-link count
             var maxSize = 4 * VariableSizeEncoding.MaximumSizeOf<long>();
             for (int i = 0; i < countOfLevels; i++)
             {
-                maxSize += EdgesPerLevel[i].Count * VariableSizeEncoding.MaximumSizeOf<long>();
+                maxSize += _edgesPerLevel[i].Count * VariableSizeEncoding.MaximumSizeOf<long>();
             }
 
             buffer.EnsureCapacityFor(maxSize);
@@ -164,7 +154,7 @@ public partial class Hnsw
 
             for (int i = 0; i < countOfLevels; i++)
             {
-                Span<long> span = EdgesPerLevel[i].ToSpan();
+                Span<long> span = _edgesPerLevel[i].ToSpan();
                 int len = Sorting.SortAndRemoveDuplicates(span);
                 span = span[..len];
                 long prev = 0;
