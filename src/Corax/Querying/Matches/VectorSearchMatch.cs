@@ -133,9 +133,9 @@ public struct VectorSearchMatch : IPostFilterMatch
                 }
             }
 
-            _scanningQuery = IndexSearcher.VectorSearchUtils.ShouldScan(_indexSearcher, _filterEntriesCount, _isExact, _filterQuery, _scanningThreshold, _numberOfCandidates);
+            var searchState = _indexSearcher.GetOrCreateVectorSearchState(_metadata.FieldName);
+            _scanningQuery = IndexSearcher.VectorSearchUtils.ShouldScan(_indexSearcher, _filterEntriesCount, _isExact, _filterQuery, _scanningThreshold, _numberOfCandidates, searchState.Options.CountOfVectors);
             var vector = _vectorToSearch.GetEmbeddingMemory();
-            var fieldName = _metadata.FieldName;
 
             ContextBoundNativeList<long> nodesIdsToScan = default;
             if (_scanningQuery)
@@ -152,14 +152,14 @@ public struct VectorSearchMatch : IPostFilterMatch
 
                 _nodesIdsToScan = nodesIdsToScan;
             }
-            var searchState = _indexSearcher.GetOrCreateVectorSearchState(fieldName);
 
             RoaringBitmap? filter = _filterQuery != null ? _filterResults : null;
             _vectorSearchRetriever = _isExact switch
             {
                 _ when _scanningQuery => Hnsw.ExactNearest(searchState, _numberOfCandidates, vector, _minimumMatch, nodesToScan: nodesIdsToScan),
                 true => Hnsw.ExactNearest(searchState, _numberOfCandidates, vector, _minimumMatch),
-                _ => Hnsw.ApproximateNearest(searchState, _numberOfCandidates, vector, _minimumMatch, filter),
+                _ => Hnsw.ApproximateNearest(searchState, _numberOfCandidates, vector, _minimumMatch, filter,
+                    filter is { } f ? IndexSearcher.VectorSearchUtils.FilterNodes(_indexSearcher, _metadata, f) : null),
             };
 
             _isEmpty = _scanningQuery
@@ -281,23 +281,27 @@ public struct VectorSearchMatch : IPostFilterMatch
         distances.Truncate(matchesCount);
         matches.Truncate(matchesCount);
 
-        // The same order as SortAll gives for `order by score()`: best score first, NaN last, equal scores by entry id.
         if (_sortByScore)
-        {
-            using var _ = _indexSearcher.Allocator.Allocate(matchesCount, out Span<long> keys);
-            using var __ = _indexSearcher.Allocator.Allocate(matchesCount, out Span<float> idOrderedDistances);
-            distances.Results.CopyTo(idOrderedDistances);
-            for (var i = 0; i < keys.Length; i++)
-                keys[i] = SortingHelpers.PackScore(Bm25Relevance.InitialScoreValue + _vectorSearchRetriever.DistanceToScore(idOrderedDistances[i]), i, direction: -1);
-
-            keys.Sort(matches.Results);
-            for (var i = 0; i < keys.Length; i++)
-                distances.Results[i] = idOrderedDistances[(int)keys[i]];
-        }
+            SortByScore(_indexSearcher, ref _vectorSearchRetriever, matches.Results, distances.Results);
 
         Count = _matches.Count;
 
         Dispose();
+    }
+
+    // The same order as SortAll gives for `order by score()`: best score first, NaN last, equal scores by entry id.
+    // The matches come in entry id order, and the distances are permuted along with them.
+    internal static void SortByScore(IndexSearcher searcher, ref Hnsw.VectorSearchRetriever retriever, Span<long> matches, Span<float> distances)
+    {
+        using var _ = searcher.Allocator.Allocate(matches.Length, out Span<long> keys);
+        using var __ = searcher.Allocator.Allocate(matches.Length, out Span<float> idOrderedDistances);
+        distances.CopyTo(idOrderedDistances);
+        for (var i = 0; i < keys.Length; i++)
+            keys[i] = SortingHelpers.PackScore(Bm25Relevance.InitialScoreValue + retriever.DistanceToScore(idOrderedDistances[i]), i, direction: -1);
+
+        keys.Sort(matches);
+        for (var i = 0; i < keys.Length; i++)
+            distances[i] = idOrderedDistances[(int)keys[i]];
     }
     
     // Vector match results are not entry-id ordered, so there is no sorted fast path; behaves exactly like Score.
@@ -317,10 +321,6 @@ public struct VectorSearchMatch : IPostFilterMatch
             ref var matchesRef = ref MemoryMarshal.GetReference(matches);
             ref var scoresRef = ref MemoryMarshal.GetReference(scores);
             ref var distanceRef = ref MemoryMarshal.GetReference(_distances.Results);
-            if (_filterQuery != null)
-                _filterQuery.Score(matches, scores, boostFactor);
-
-
             for (var i = 0; i < matches.Length; ++i)
             {
                 var match = Unsafe.Add(ref matchesRef, i);
