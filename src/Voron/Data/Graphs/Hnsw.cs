@@ -1328,15 +1328,22 @@ public unsafe partial class Hnsw
 
             long MergePostingList(long postingList, NativeList<long> modifications)
             {
-                // We may have duplicates in the list.
-                // Scenarios:
-                // 1) additions: when the source document contains a list of the same vectors
-                // 2) removals: when the deleted document contained a list of the same vectors
-                // However, the HNSW does not use frequency. So we want to have information in buffer about:
-                // - There was an addition
-                // - There was a removal
-                // In such case, we can just sort and remove duplicates to have unique list.
-                modifications.Shrink(Sorting.SortAndRemoveDuplicates(modifications.ToSpan()));
+                // A document registers or removes the same vector once per occurrence, and the graph keeps no frequency, so equal modifications count once.
+                // An update that keeps the entry id and the vector removes and adds the same entry: the pair cancels and the entry stays as stored.
+                var modified = modifications.ToSpan()[..Sorting.SortAndRemoveDuplicates(modifications.ToSpan())];
+                var kept = 0;
+                for (var i = 0; i < modified.Length; i++)
+                {
+                    // Sorting puts the removal of an entry right after its addition.
+                    if ((modified[i] & 1) == 0 && i + 1 < modified.Length && modified[i + 1] == (modified[i] | 1))
+                    {
+                        i++;
+                        continue;
+                    }
+
+                    modified[kept++] = modified[i];
+                }
+                modifications.Shrink(kept);
 
                 listBuffer.Clear();
                 listBuffer.AddRange(modifications.ToSpan());
@@ -1360,14 +1367,8 @@ public unsafe partial class Hnsw
                         return UpdatePostingList(rawPostingListId, in modifications, pforEncoder, ref pforDecoder, ref listBuffer);
                 }
 
-                // Due to deduplication performed before reading the posting list from disk, we can now have the following scenarios:
-                // 1) 2x Additions + 1x Removal
-                // There was an update of the document. So, we have 1x addition and 1x removal from indexing, plus the loaded entry id from disk -> the ID will remain in the buffer
-                // 2) 1x Addition + 1x Removal:
-                // There was a delete operation during indexing, plus the loaded entry id from disk: id will be removed from buffer
-                // 3) 1x Addition: New document 
-                // INFO: All other scenarios are invalid.
-                PostingList.SortModificationsAndRemoveDuplicates(ref listBuffer);
+                // The same merge as a large posting list: the stored entries and the additions, without the removed entries.
+                PostingList.SortEntriesAndRemoveDuplicatesAndRemovals(ref listBuffer);
 
                 if (listBuffer.Count is 0 or 1)
                 {

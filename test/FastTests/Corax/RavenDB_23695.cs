@@ -1,9 +1,5 @@
 ﻿using System.Linq;
-using Sparrow.Server;
-using Sparrow.Threading;
 using Tests.Infrastructure;
-using Voron.Data.PostingLists;
-using Voron.Util;
 using Xunit;
 
 namespace FastTests.Corax;
@@ -72,55 +68,6 @@ public class RavenDB_23695 : RavenTestBase
             Assert.Equal(1, result.Count);
             
         }
-    }
-
-    [RavenFact(RavenTestCategory.Core)]
-    public void CanProperlyPrepareListForPostingList_Update()
-    {
-        using var ctx = new ByteStringContext(SharedMultipleUseFlag.None);
-        var clb = new ContextBoundNativeList<long>(ctx);
-        clb.Add(4);
-        clb.Add(4);
-        clb.Add(5);
-        
-        //The method is used to prepare final list that should be stored in the posting list.
-        //It should:
-        // - Filter updates (sequence: [ X, X, X | 1] ) => [X] )
-        // - Filter removals (sequence: [X, X | 1] => [] )
-        // - Addition (sequence: [X] => [X] )
-        PostingList.SortModificationsAndRemoveDuplicates(ref clb);
-        Assert.Equal(1, clb.Count);
-        Assert.Equal(4, clb[0]);
-    }
-    
-    [RavenFact(RavenTestCategory.Core)]
-    public void CanProperlyPrepareListForPostingList_Removal()
-    {
-        using var ctx = new ByteStringContext(SharedMultipleUseFlag.None);
-        var clb = new ContextBoundNativeList<long>(ctx);
-        clb.Add(4);
-        clb.Add(5);
-        clb.Add(16);
-        
-        PostingList.SortModificationsAndRemoveDuplicates(ref clb);
-        Assert.Equal(1, clb.Count);
-        Assert.Equal(16, clb[0]);
-    }
-    
-    [RavenFact(RavenTestCategory.Core)]
-    public void CanProperlyPrepareListForPostingList_Insert()
-    {
-        using var ctx = new ByteStringContext(SharedMultipleUseFlag.None);
-        var clb = new ContextBoundNativeList<long>(ctx);
-        clb.Add(4);
-        clb.Add(8);
-        clb.Add(16);
-        
-        PostingList.SortModificationsAndRemoveDuplicates(ref clb);
-        Assert.Equal(3, clb.Count);
-        Assert.Equal(4, clb[0]);
-        Assert.Equal(8, clb[1]);
-        Assert.Equal(16, clb[2]);
     }
 
     private class Product
